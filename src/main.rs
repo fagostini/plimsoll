@@ -55,8 +55,8 @@ enum Cmd {
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
     },
-    /// Stay running: when a catalogued drive or phone is plugged in, rescan it, verify for
-    /// --budget, and send a desktop notification. Run as a systemd user service (contrib/plimsoll.service)
+    /// Stay running: when a drive or phone is plugged in, ask (desktop notification) before
+    /// scanning it; catalogued drives are rescanned and verified for --budget. Run as a systemd user service (contrib/plimsoll.service)
     Watch {
         /// Verify time per drive, per plug-in
         #[arg(long, default_value = "10m")]

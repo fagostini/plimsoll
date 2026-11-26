@@ -19,7 +19,7 @@ restic, Borg, rsync and Syncthing make them.
 - **Debian/Ubuntu/Mint**: `plimsoll_*.deb` from [Releases](https://github.com/fagostini/plimsoll/releases).
 - **Flatpak**: `io.github.fagostini.Plimsoll.flatpak` from Releases, then `flatpak install ./io.github.fagostini.Plimsoll.flatpak`.
 - **Static CLI** (any Linux, incl. NAS): `plimsoll-x86_64-linux-musl` / `plimsoll-aarch64-linux-musl` from Releases.
-- **From source**: `cargo install --path .` (CLI) or `cargo build --release --features gui` (adds `plimsoll-gui`).
+- **From source**: `cargo install --path .` (CLI only) or `cargo install --path . --features gui` (CLI + `plimsoll-gui`).
 
 ## Use
 
@@ -36,7 +36,7 @@ plimsoll at-risk --min-size 1M                       # files below policy, large
 plimsoll retire Archive1                             # exit 0 only if safe to wipe
 plimsoll verify /media/me/Archive2 --budget 2h       # catch silent corruption
 plimsoll export Archive2 > archive2.csv
-plimsoll watch                                       # rescan + verify on plug-in, desktop notification
+plimsoll watch                                       # on plug-in, ask, then rescan + verify
 ```
 
 The desktop app (`plimsoll-gui`) covers the same flows.
@@ -60,7 +60,7 @@ copies = 0
 A copy is counted once per physical disk: hardlinks, duplicates and other partitions of the
 same disk don't add safety.
 
-**Auto-scan on plug-in**: `systemctl --user enable --now plimsoll` (installed by the .deb).
+**Scan on plug-in**: `systemctl --user enable --now plimsoll` (installed by the .deb). Each plugged-in drive gets a notification; nothing is scanned unless you click it.
 
 **NAS**: run the static binary on the NAS and import its ledger; see [contrib/nas-agent.md](contrib/nas-agent.md).
 

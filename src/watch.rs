@@ -1,6 +1,6 @@
-//! `plimsoll watch`: when a known drive or phone appears, rescan it, spend a
-//! verify budget on it, and say what changed in a desktop notification.
-//! Unknown drives only get a hint; cataloguing is the user's call.
+//! `plimsoll watch`: when a drive or phone appears, ask in a desktop notification
+//! before touching it. Known drives: rescan + verify budget, then say what changed.
+//! Unknown drives: offer to catalog them. No answer, no scan.
 
 use crate::accounting::{self, Filter, Policy};
 use crate::volume::{self, Volume};
@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub struct Opts {
@@ -50,6 +51,19 @@ fn notify(summary: &str, body: &str) {
     let _ = Command::new("notify-send").args(["--app-name=Plimsoll", "--icon=drive-harddisk", summary, body]).status();
 }
 
+/// Notification with one button; true only if the user clicked it.
+/// notify-send without `--action` support (libnotify < 0.7.10) fails, which counts as "no".
+fn ask(summary: &str, body: &str, button: &str) -> bool {
+    eprintln!("{summary}: {body}");
+    Command::new("notify-send")
+        .args(["--app-name=Plimsoll", "--icon=drive-harddisk", &format!("--action=go={button}"), summary, body])
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.trim_ascii() == b"go")
+}
+
+/// One scan/verify at a time; prompts wait in parallel so an ignored one doesn't block the next drive.
+static BUSY: Mutex<()> = Mutex::new(());
+
 fn below_policy(db: &Connection, policy: &Policy, vol_id: i64) -> Result<u64> {
     accounting::at_risk(db, policy, &Filter { volume: Some(vol_id), min_size: 1, list_files: true }, &mut std::io::sink())
 }
@@ -60,13 +74,19 @@ pub fn watch(db_path: &Path, policy_path: &Path, o: &Opts) -> Result<()> {
     let mut seen = HashSet::new();
     loop {
         let now = candidates();
+        let mut jobs = Vec::new();
         for path in now.difference(&seen) {
-            if let Err(e) = handle(&exe, db_path, policy_path, path, &o.budget) {
-                notify("Plimsoll", &format!("{}: {e:#}", path.display()));
-            }
+            let (exe, db_path, policy_path, path, budget) =
+                (exe.clone(), db_path.to_path_buf(), policy_path.to_path_buf(), path.clone(), o.budget.clone());
+            jobs.push(std::thread::spawn(move || {
+                if let Err(e) = handle(&exe, &db_path, &policy_path, &path, &budget) {
+                    notify("Plimsoll", &format!("{}: {e:#}", path.display()));
+                }
+            }));
         }
         seen = now;
         if o.once {
+            jobs.into_iter().for_each(|j| _ = j.join());
             return Ok(());
         }
         // ponytail: 2 s poll of a few dirs; udisks2 signals if this ever shows up in powertop
@@ -79,19 +99,32 @@ fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &
     let db = crate::store::open(db_path)?;
     let known: Option<(i64, String)> =
         db.query_row("SELECT id, label FROM volume WHERE uuid = ?1", [&vol.uuid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-    let Some((vol_id, label)) = known else {
-        notify(&format!("New drive: {}", vol.label), &format!("Not in the ledger. To catalog it: plimsoll scan {}", path.display()));
-        return Ok(());
-    };
-    let policy = Policy::load(policy_path)?;
-    let before = below_policy(&db, &policy, vol_id)?;
     drop(db);
-
     // Child processes: same code path as the CLI, and a crash there can't kill the watcher.
     let run = |args: &[&str]| -> Result<i32> {
         let st = Command::new(exe).arg("--db").arg(db_path).arg("--policy").arg(policy_path).args(args).arg(path).status()?;
         Ok(st.code().unwrap_or(-1))
     };
+
+    let Some((vol_id, label)) = known else {
+        let title = format!("New drive: {}", vol.label);
+        if !ask(&title, &format!("Not in the ledger: {}", path.display()), "Catalog") || !path.exists() {
+            return Ok(());
+        }
+        let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        let msg = if run(&["scan"])? == 2 { "catalogued, with read errors; check the drive" } else { "catalogued" };
+        notify(&vol.label, msg);
+        return Ok(());
+    };
+    if !ask(&label, &format!("Plugged in: {}", path.display()), "Rescan and verify") || !path.exists() {
+        return Ok(());
+    }
+    let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+    let db = crate::store::open(db_path)?;
+    let policy = Policy::load(policy_path)?;
+    let before = below_policy(&db, &policy, vol_id)?;
+    drop(db);
+
     let scan = run(&["scan"])?;
     let verify = if vol.is_phone() { 0 } else { run(&["verify", "--budget", budget])? };
 

@@ -1,7 +1,7 @@
 # Packaged: systemctl --user enable --now plimsoll
 # From source: cp contrib/plimsoll.service ~/.config/systemd/user/ (plimsoll must be on PATH)
 [Unit]
-Description=Plimsoll: rescan and verify drives when they are plugged in
+Description=Plimsoll: offer to rescan and verify drives when they are plugged in
 After=graphical-session.target
 
 [Service]
