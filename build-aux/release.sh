@@ -6,6 +6,8 @@ set -eu
 cd "$(dirname "$0")/.."
 v=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 rm -rf dist && mkdir dist
+# Panic locations embed source paths; keep the builder's home dir out of published binaries.
+export RUSTFLAGS="--remap-path-prefix=$HOME=/build"
 
 cargo build --release --features gui
 cargo deb --no-build -o dist/
