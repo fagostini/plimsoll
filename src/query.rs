@@ -34,6 +34,30 @@ pub fn parse_size(s: &str) -> Result<u64> {
     Ok((n * mult as f64) as u64)
 }
 
+/// "90s", "30m", "2h", "1h30m" → duration.
+pub fn parse_duration(s: &str) -> Result<std::time::Duration> {
+    let mut total = 0u64;
+    let mut num = String::new();
+    for c in s.trim().chars() {
+        match c {
+            '0'..='9' => num.push(c),
+            's' | 'm' | 'h' | 'd' if !num.is_empty() => {
+                let mult = match c {
+                    's' => 1,
+                    'm' => 60,
+                    'h' => 3600,
+                    _ => 86_400,
+                };
+                total += num.parse::<u64>()? * mult;
+                num.clear();
+            }
+            _ => bail!("bad duration \"{s}\"; use e.g. 30m, 2h, 1h30m"),
+        }
+    }
+    anyhow::ensure!(num.is_empty() && !s.trim().is_empty(), "bad duration \"{s}\"; use e.g. 30m, 2h, 1h30m");
+    Ok(std::time::Duration::from_secs(total))
+}
+
 /// 64 hex chars → 32 bytes.
 pub fn parse_hex32(s: &str) -> Option<Vec<u8>> {
     if s.len() != 64 || !s.is_ascii() {
@@ -291,6 +315,9 @@ mod tests {
         assert_eq!(parse_size("1.5m").unwrap(), 1_572_864);
         assert_eq!(parse_size("2GiB").unwrap(), 2 << 30);
         assert!(parse_size("3X").is_err() && parse_size("-1").is_err() && parse_size("M").is_err());
+        assert_eq!(parse_duration("1h30m").unwrap().as_secs(), 5400);
+        assert_eq!(parse_duration("45s").unwrap().as_secs(), 45);
+        assert!(parse_duration("30").is_err() && parse_duration("").is_err() && parse_duration("2x").is_err());
         assert_eq!(parse_hex32(&"0aFF".repeat(16)).unwrap()[..2], [0x0a, 0xff]);
         assert!(parse_hex32("abc").is_none() && parse_hex32(&"zz".repeat(32)).is_none());
     }

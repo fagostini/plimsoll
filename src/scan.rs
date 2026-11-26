@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::fs::{self, File};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -53,29 +53,61 @@ struct Entry {
     inode: Option<i64>,
 }
 
-enum Hashed {
+pub enum Hashed {
     Ok([u8; 32]),
-    /// File changed while being read; record new metadata, retry next scan.
+    /// File changed while being read (new size, new mtime); retry later.
     Changed(i64, i64),
     Err(std::io::Error),
 }
 
-fn mtime_ns(md: &fs::Metadata) -> i64 {
+pub fn mtime_ns(md: &fs::Metadata) -> i64 {
     md.mtime().saturating_mul(1_000_000_000).saturating_add(md.mtime_nsec())
 }
 
-fn hash_file(e: &Entry) -> Hashed {
+/// Hash a file, then re-stat it: if it changed while being read, the hash is meaningless.
+pub fn hash_file(path: &Path, size: i64, mtime: i64) -> Hashed {
     let run = || -> std::io::Result<Hashed> {
-        let f = File::open(&e.abs)?;
+        let f = File::open(path)?;
         let mut h = blake3::Hasher::new();
         h.update_reader(&f)?;
         let md = f.metadata()?;
-        if md.len() as i64 != e.size || mtime_ns(&md) != e.mtime_ns {
+        if md.len() as i64 != size || mtime_ns(&md) != mtime {
             return Ok(Hashed::Changed(md.len() as i64, mtime_ns(&md)));
         }
         Ok(Hashed::Ok(*h.finalize().as_bytes()))
     };
     run().unwrap_or_else(Hashed::Err)
+}
+
+/// Run `work` on every item with `jobs` threads; `done` gets results on the
+/// calling thread (which owns the database), in completion order.
+pub fn parallel<T: Sync, R: Send>(
+    items: &[T],
+    jobs: usize,
+    work: impl Fn(&T) -> R + Sync,
+    mut done: impl FnMut(usize, R) -> Result<()>,
+) -> Result<()> {
+    let next = AtomicUsize::new(0);
+    let (send, recv) = mpsc::channel();
+    std::thread::scope(|s| {
+        for _ in 0..jobs.max(1) {
+            let (send, next, work) = (send.clone(), &next, &work);
+            s.spawn(move || {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    if send.send((i, work(item))).is_err() {
+                        break; // receiver bailed out with an error
+                    }
+                }
+            });
+        }
+        drop(send);
+        for (i, r) in recv {
+            done(i, r)?;
+        }
+        Ok(())
+    })
 }
 
 pub fn scan(
@@ -214,64 +246,45 @@ fn process(
         return Ok(());
     }
 
-    let next = AtomicUsize::new(0);
-    let (send, recv) = mpsc::channel();
-    std::thread::scope(|s| -> Result<()> {
-        for _ in 0..jobs.max(1) {
-            let send = send.clone();
-            let (next, changed) = (&next, &changed);
-            s.spawn(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(e) = changed.get(i) else { break };
-                    if send.send((i, hash_file(e))).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(send);
-
-        let upsert_sql = "INSERT INTO file(volume_id, path, size, mtime_ns, inode, hash, hashed_at, verified_at, seen_at, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 'ok')
-             ON CONFLICT(volume_id, path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns,
-               inode=excluded.inode, hash=excluded.hash, hashed_at=excluded.hashed_at,
-               verified_at=excluded.verified_at, seen_at=excluded.seen_at, state='ok'";
-        let mut tx = db.transaction()?;
-        let mut last_commit = Instant::now();
-        for (i, res) in recv {
-            let e = &changed[i];
-            let (size, mt, hash) = match res {
-                Hashed::Ok(h) => {
-                    st.hashed += 1;
-                    st.bytes_hashed += e.size as u64;
-                    (e.size, e.mtime_ns, Some(h.to_vec()))
-                }
-                Hashed::Changed(size, mt) => {
-                    eprintln!("\nnote: {} changed while reading; will hash next scan", e.abs.display());
-                    (size, mt, None)
-                }
-                Hashed::Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue, // deleted mid-scan
-                Hashed::Err(err) => {
-                    eprintln!("\nwarning: {}: {err}", e.abs.display());
-                    st.errors += 1;
-                    (e.size, e.mtime_ns, None)
-                }
-            };
-            let hashed_at = hash.as_ref().map(|_| now());
-            tx.prepare_cached(upsert_sql)?
-                .execute(params![vol_id, e.rel, size, mt, e.inode, hash, hashed_at, scan_id])?;
-            if last_commit.elapsed() >= COMMIT_EVERY {
-                tx.commit()?;
-                tx = db.transaction()?;
-                last_commit = Instant::now();
-                st.elapsed = t0.elapsed();
-                progress(st);
+    let upsert_sql = "INSERT INTO file(volume_id, path, size, mtime_ns, inode, hash, hashed_at, verified_at, seen_at, state)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 'ok')
+         ON CONFLICT(volume_id, path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns,
+           inode=excluded.inode, hash=excluded.hash, hashed_at=excluded.hashed_at,
+           verified_at=excluded.verified_at, seen_at=excluded.seen_at, state='ok'";
+    let db: &Connection = db;
+    db.execute_batch("BEGIN")?;
+    let mut last_commit = Instant::now();
+    parallel(&changed, jobs, |e| hash_file(&e.abs, e.size, e.mtime_ns), |i, res| {
+        let e = &changed[i];
+        let (size, mt, hash) = match res {
+            Hashed::Ok(h) => {
+                st.hashed += 1;
+                st.bytes_hashed += e.size as u64;
+                (e.size, e.mtime_ns, Some(h.to_vec()))
             }
+            Hashed::Changed(size, mt) => {
+                eprintln!("\nnote: {} changed while reading; will hash next scan", e.abs.display());
+                (size, mt, None)
+            }
+            Hashed::Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()), // deleted mid-scan
+            Hashed::Err(err) => {
+                eprintln!("\nwarning: {}: {err}", e.abs.display());
+                st.errors += 1;
+                (e.size, e.mtime_ns, None)
+            }
+        };
+        let hashed_at = hash.as_ref().map(|_| now());
+        db.prepare_cached(upsert_sql)?
+            .execute(params![vol_id, e.rel, size, mt, e.inode, hash, hashed_at, scan_id])?;
+        if last_commit.elapsed() >= COMMIT_EVERY {
+            db.execute_batch("COMMIT; BEGIN")?;
+            last_commit = Instant::now();
+            st.elapsed = t0.elapsed();
+            progress(st);
         }
-        tx.commit()?;
         Ok(())
     })?;
+    db.execute_batch("COMMIT")?;
     st.elapsed = t0.elapsed();
     progress(st);
     Ok(())

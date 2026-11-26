@@ -111,6 +111,7 @@ struct Row {
     size: u64,
     copies: u32,
     locations: u32,
+    corrupt: bool,
 }
 
 #[derive(Default)]
@@ -137,13 +138,19 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
            FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
            WHERE f.state = 'ok' AND f.hash IS NOT NULL AND f.size > 0
            GROUP BY f.hash HAVING copies < ?1 OR locs < ?2)
-         SELECT h.hash, f.volume_id, v.label, f.path, f.size, h.copies, h.locs
+         SELECT h.hash, f.volume_id, v.label, f.path, f.size, h.copies, h.locs, 0
            FROM h JOIN file f ON f.hash = h.hash JOIN volume v ON v.id = f.volume_id
            WHERE f.state = 'ok'
          UNION ALL
-         SELECT NULL, f.volume_id, v.label, f.path, f.size, 1, 1
+         SELECT NULL, f.volume_id, v.label, f.path, f.size, 1, 1, 0
            FROM file f JOIN volume v ON v.id = f.volume_id
            WHERE f.state = 'ok' AND f.hash IS NULL AND f.size > 0
+         UNION ALL
+         -- Corrupt, and no good copy anywhere: the content is already lost here.
+         SELECT f.hash, f.volume_id, v.label, f.path, f.size, 0, 0, 1
+           FROM file f JOIN volume v ON v.id = f.volume_id
+           WHERE f.state = 'corrupt' AND f.size > 0
+             AND NOT EXISTS (SELECT 1 FROM file g WHERE g.hash = f.hash AND g.state = 'ok')
          ORDER BY 1",
     )?;
     let rows = st.query_map(params![ceil.copies, ceil.locations], |r| {
@@ -155,6 +162,7 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
             size: r.get::<_, i64>(4)? as u64,
             copies: r.get(5)?,
             locations: r.get(6)?,
+            corrupt: r.get(7)?,
         })
     })?;
 
@@ -177,7 +185,7 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
             let path = lossy(&r.path);
             if f.list_files {
                 listed.push([
-                    format!("{}:/{path}", r.label),
+                    format!("{}:/{path}{}", r.label, if r.corrupt { "  (corrupt)" } else { "" }),
                     human(r.size),
                     format!("{}/{}", r.copies, req.copies),
                     format!("{}/{}", r.locations, req.locations),
@@ -403,6 +411,16 @@ mod tests {
         let first = s.lines().nth(1).unwrap();
         assert!(first.starts_with("A1:/Photos  (1 file)"), "largest folder first: {s}");
         assert!(s.contains("A1:/Docs  (2 files)"), "{s}");
+    }
+
+    #[test]
+    fn corrupt_file_without_good_copy_is_at_risk() {
+        let db = ledger();
+        // raw.cr2 has an ok copy on A1 and a corrupt one on B; make A1's corrupt too.
+        db.execute("UPDATE file SET state = 'corrupt' WHERE path = CAST('Photos/raw.cr2' AS BLOB)", []).unwrap();
+        let (_, s) = report(&db, "", all_files());
+        assert!(s.contains("A1:/Photos/raw.cr2  (corrupt)") && s.contains("B:/Photos/raw.cr2  (corrupt)"), "{s}");
+        assert!(s.contains("0/2"), "{s}");
     }
 
     #[test]

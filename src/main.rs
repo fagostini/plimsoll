@@ -1,6 +1,7 @@
 mod accounting;
 mod query;
 mod retire;
+mod verify;
 mod scan;
 mod store;
 mod volume;
@@ -37,6 +38,17 @@ enum Cmd {
         /// Extra glob to skip (repeatable)
         #[arg(long = "exclude", short = 'x')]
         excludes: Vec<String>,
+        /// Hashing threads [default: 1 on spinning disks, else CPU count]
+        #[arg(long, short = 'j')]
+        jobs: Option<usize>,
+    },
+    /// Re-read files on a mounted volume to catch silent corruption (oldest-verified first).
+    /// Exit 1 if anything is corrupt.
+    Verify {
+        path: PathBuf,
+        /// Stop after this long, e.g. 30m, 2h; the rest waits for the next run
+        #[arg(long)]
+        budget: Option<String>,
         /// Hashing threads [default: 1 on spinning disks, else CPU count]
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
@@ -203,10 +215,7 @@ fn main() -> Result<()> {
             let vol = volume::identify(&path, label)?;
             let mut db = store::open(&db_path)?;
             let vol_id = store::upsert_volume(&db, &vol, explicit)?;
-            // Parallel reads on an HDD thrash the head; one reader is faster.
-            let jobs = jobs.unwrap_or_else(|| {
-                if vol.rotational { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()) }
-            });
+            let jobs = default_jobs(jobs, &vol);
             eprintln!(
                 "scanning {} — volume \"{}\" ({}, {}) on {}",
                 vol.scan_root.display(),
@@ -233,6 +242,60 @@ fn main() -> Result<()> {
                 std::process::exit(2);
             }
         }
+        Cmd::Verify { path, budget, jobs } => {
+            let vol = volume::identify(&path, None)?;
+            let db = ledger()?;
+            let known: bool =
+                db.query_row("SELECT count(*) > 0 FROM volume WHERE uuid = ?1", [&vol.uuid], |r| r.get(0))?;
+            anyhow::ensure!(known, "{} is not in the ledger yet; run `plimsoll scan` on it first", vol.label);
+            let vol_id = store::upsert_volume(&db, &vol, false)?;
+            let o = verify::Opts { budget: budget.as_deref().map(query::parse_duration).transpose()?, jobs: default_jobs(jobs, &vol) };
+            eprintln!("verifying {} — volume \"{}\"", vol.scan_root.display(), vol.label);
+            // Buffer the report so it isn't interleaved with the progress line.
+            let mut report = Vec::new();
+            let st = verify::verify(
+                &db,
+                &vol,
+                vol_id,
+                &o,
+                |s| {
+                    let rate = s.bytes as f64 / s.elapsed.as_secs_f64().max(0.001);
+                    eprint!("\r\x1b[K{} verified, {} corrupt ({}, {}/s)", s.verified, s.corrupt, human(s.bytes), human(rate as u64));
+                    let _ = std::io::stderr().flush();
+                },
+                &mut report,
+            )?;
+            eprint!("\r\x1b[K");
+            out.write_all(&report)?;
+            writeln!(
+                out,
+                "{}verified {} files ({}) in {:.1}s: {} corrupt, {} edited since last scan (re-hashed), {} recovered",
+                if st.corrupt + st.recovered > 0 { "\n" } else { "" },
+                st.verified + st.edited,
+                human(st.bytes),
+                st.elapsed.as_secs_f64(),
+                st.corrupt,
+                st.edited,
+                st.recovered
+            )?;
+            if st.missing > 0 {
+                writeln!(out, "{} files are no longer there; run `plimsoll scan` to update the catalog", st.missing)?;
+            }
+            if st.left > 0 {
+                writeln!(out, "{} files left for next time (budget reached); the oldest-verified go first", st.left)?;
+            }
+            if st.corrupt > 0 {
+                std::process::exit(1);
+            }
+            if st.errors > 0 {
+                std::process::exit(2);
+            }
+        }
     }
     Ok(())
+}
+
+/// Parallel reads on an HDD thrash the head; one reader is faster.
+fn default_jobs(jobs: Option<usize>, vol: &volume::Volume) -> usize {
+    jobs.unwrap_or_else(|| if vol.rotational { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()) })
 }
