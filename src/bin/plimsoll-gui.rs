@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { Button, LineEdit, StandardTableView, TabWidget, ComboBox, CheckBox, ScrollView, HorizontalBox, VerticalBox } from "std-widgets.slint";
+    import { Button, LineEdit, StandardTableView, TabWidget, ComboBox, CheckBox, ScrollView, HorizontalBox, VerticalBox, Palette } from "std-widgets.slint";
 
     export global Mono {
         in property <string> family: "monospace";
@@ -80,8 +80,36 @@ slint::slint! {
         in property <string> retire-report;
         callback retire(int, bool);
 
+        // Tutorial: -1 = hidden. Each step switches to the tab it talks about.
+        in-out property <int> tour-step: -1;
+        callback tour-done();
+        property <[{title: string, body: string, tab: int}]> steps: [
+            { tab: 0, title: "Welcome to Plimsoll",
+              body: "Plimsoll keeps a catalog of every file on every drive you own.\n\nIt tells you:\n•  where the copies of a file are\n•  which files exist only once\n•  whether a drive is safe to wipe\n\nIt never changes, moves or deletes your files." },
+            { tab: 0, title: "1. Catalog a drive",
+              body: "•  Plug in a drive and click Choose…\n•  Optionally give it a label\n•  Click Scan\n\nRepeat for every drive, phone or cloud folder you own." },
+            { tab: 0, title: "2. Keep the catalog current",
+              body: "Select a drive in the table, then:\n\n•  Rescan: picks up changes\n•  Verify: catches silent corruption\n•  Set location: home, offsite…" },
+            { tab: 1, title: "3. Browse and find",
+              body: "Works even with the drives unplugged.\n\n•  Double-click a folder to open it\n•  Select a file to see all its copies\n•  Find searches every drive by name" },
+            { tab: 2, title: "4. Files at risk",
+              body: "Click Check to list files with too few copies.\n\nThe default is 2 copies of everything. Change it in ~/.config/plimsoll/policy.toml." },
+            { tab: 3, title: "5. Can I wipe this drive?",
+              body: "Pick a drive and click Check.\n\nIt says \"Safe to wipe\" only if every file has enough copies elsewhere." },
+            { tab: 0, title: "You're set",
+              body: "Start by cataloguing your first drive.\n\nReopen this tutorial any time with the ? button, bottom right." },
+        ];
+        public function show-step(i: int) {
+            root.tour-step = i;
+            tabs.current-index = root.steps[i].tab;
+        }
+        function end-tour() {
+            root.tour-step = -1;
+            root.tour-done();
+        }
+
         VerticalBox {
-            TabWidget {
+            tabs := TabWidget {
                 Tab {
                     title: "Volumes";
                     VerticalBox {
@@ -162,7 +190,47 @@ slint::slint! {
                     }
                 }
             }
-            Text { text: root.status; color: #888; overflow: elide; }
+            HorizontalBox {
+                padding: 0;
+                Text { text: root.status; color: #888; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                Button { text: "?"; accessible-label: "Tutorial"; enabled: root.tour-step < 0; clicked => { root.show-step(0); } }
+            }
+        }
+
+        if root.tour-step >= 0: Rectangle {
+            x: 0; y: 0; width: root.width; height: root.height;
+            background: #000000a0;
+            TouchArea { }  // the app underneath stays visible but can't be clicked
+            Rectangle {
+                width: min(560px, parent.width - 32px);
+                height: card.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                card := VerticalBox {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: "Step " + (root.tour-step + 1) + " of " + root.steps.length; color: #888; }
+                    Text { text: root.steps[root.tour-step].title; font-size: 18px; font-weight: 700; }
+                    Text { text: root.steps[root.tour-step].body; wrap: word-wrap; font-size: 15px; }
+                    HorizontalBox {
+                        padding: 0;
+                        Button { text: "Skip tutorial"; clicked => { root.end-tour(); } }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button { text: "Back"; enabled: root.tour-step > 0; clicked => { root.show-step(root.tour-step - 1); } }
+                        Button {
+                            text: root.tour-step == root.steps.length - 1 ? "Finish" : "Next";
+                            primary: true;
+                            clicked => {
+                                if root.tour-step == root.steps.length - 1 { root.end-tour(); } else { root.show-step(root.tour-step + 1); }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -546,6 +614,17 @@ fn main() -> Result<()> {
             ui.set_retire_verdict(if safe { "Safe to wipe" } else { "NOT safe to wipe" }.into());
             ui.set_retire_report(report.into());
         }
+    });
+
+    // --- Tutorial: shown until finished or skipped once ---
+    let tour_marker = store::xdg("XDG_CONFIG_HOME", ".config").join("plimsoll/tutorial-done");
+    if !tour_marker.exists() {
+        ui.invoke_show_step(0);
+    }
+    ui.on_tour_done(move || {
+        // ponytail: a failed write just means the tutorial shows again next launch
+        let _ = tour_marker.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(&tour_marker, "");
     });
 
     ui.run()?;
