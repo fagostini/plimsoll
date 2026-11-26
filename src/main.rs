@@ -1,3 +1,4 @@
+mod accounting;
 mod query;
 mod scan;
 mod store;
@@ -5,6 +6,7 @@ mod volume;
 
 use anyhow::{Context, Result};
 use query::human;
+use rusqlite::OptionalExtension;
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -16,6 +18,9 @@ struct Cli {
     /// Ledger database [default: $XDG_DATA_HOME/plimsoll/ledger.db]
     #[arg(long, global = true, env = "PLIMSOLL_DB")]
     db: Option<PathBuf>,
+    /// Copy rules [default: $XDG_CONFIG_HOME/plimsoll/policy.toml; 2 copies if missing]
+    #[arg(long, global = true, env = "PLIMSOLL_POLICY")]
+    policy: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -51,11 +56,28 @@ enum Cmd {
         /// Only this volume (label or UUID)
         volume: Option<String>,
     },
+    /// Show every copy of a file: a local path (hashed now), VOLUME:/path, or a BLAKE3 hex hash. Exit 1 if below policy
+    Copies { file: String },
+    /// List files below the copy policy, largest folders first. Exit 1 if any.
+    AtRisk {
+        /// Only files on this volume
+        #[arg(long, short)]
+        volume: Option<String>,
+        /// Ignore files smaller than this (e.g. 500K, 1M, 2G)
+        #[arg(long, default_value = "1")]
+        min_size: String,
+        /// One line per file instead of per folder
+        #[arg(long)]
+        files: bool,
+    },
+    /// Show or set where a volume's disk is kept (e.g. home, offsite); "" clears it
+    Location { volume: String, name: Option<String> },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(store::default_path);
+    let policy_path = cli.policy.unwrap_or_else(accounting::default_policy_path);
     // Queries must not create an empty ledger as a side effect.
     let ledger = || -> Result<rusqlite::Connection> {
         anyhow::ensure!(db_path.exists(), "no ledger at {} yet; run `plimsoll scan PATH` first", db_path.display());
@@ -88,6 +110,67 @@ fn main() -> Result<()> {
             let db = ledger()?;
             let v = vol_id(&db, volume)?;
             query::export(&db, v, &mut out)?;
+        }
+        Cmd::Copies { file } => {
+            let db = ledger()?;
+            let policy = accounting::Policy::load(&policy_path)?;
+            let local = std::path::Path::new(&file);
+            let hash = if let Some(h) = query::parse_hex32(&file) {
+                h
+            } else if local.is_file() {
+                let mut h = blake3::Hasher::new();
+                h.update_reader(std::fs::File::open(local)?)?;
+                h.finalize().as_bytes().to_vec()
+            } else {
+                anyhow::ensure!(!local.is_dir(), "{file} is a directory; try `plimsoll at-risk --volume …`");
+                let (id, _, path) = query::resolve_location(&db, &file)?;
+                let h: Option<Option<Vec<u8>>> = db
+                    .query_row("SELECT hash FROM file WHERE volume_id = ?1 AND path = ?2", rusqlite::params![id, path], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                h.with_context(|| format!("{file} is not in the ledger"))?
+                    .with_context(|| format!("{file} is not hashed yet; rescan its volume"))?
+            };
+            if !accounting::copies(&db, &policy, &hash, &mut out)?.1 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::AtRisk { volume, min_size, files } => {
+            let db = ledger()?;
+            let policy = accounting::Policy::load(&policy_path)?;
+            let f = accounting::Filter {
+                volume: vol_id(&db, volume)?,
+                min_size: query::parse_size(&min_size)?,
+                list_files: files,
+            };
+            if accounting::at_risk(&db, &policy, &f, &mut out)? > 0 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Location { volume, name } => {
+            let db = ledger()?;
+            let (id, label) = query::resolve_volume(&db, &volume)?
+                .with_context(|| format!("no volume called \"{volume}\" (see `plimsoll volumes`)"))?;
+            let dev = "(SELECT device_id FROM volume WHERE id = ?1)";
+            match name {
+                Some(n) => {
+                    let n = Some(n.trim()).filter(|s| !s.is_empty());
+                    db.execute(&format!("UPDATE device SET location = ?2 WHERE id = {dev}"), rusqlite::params![id, n])?;
+                    let others: i64 = db.query_row(
+                        &format!("SELECT count(*) - 1 FROM volume WHERE device_id = {dev}"),
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    let also = if others > 0 { format!(" (and {others} other volume(s) on the same disk)") } else { String::new() };
+                    writeln!(out, "{label}{also}: location {}", n.unwrap_or("cleared"))?;
+                }
+                None => {
+                    let loc: Option<String> =
+                        db.query_row(&format!("SELECT location FROM device WHERE id = {dev}"), [id], |r| r.get(0))?;
+                    writeln!(out, "{}", loc.as_deref().unwrap_or("-"))?;
+                }
+            }
         }
         Cmd::Scan { path, label, excludes, jobs } => {
             let explicit = label.is_some();

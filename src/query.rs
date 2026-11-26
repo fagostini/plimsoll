@@ -16,7 +16,33 @@ pub fn human(bytes: u64) -> String {
     format!("{v:.1} TiB")
 }
 
-fn lossy(b: &[u8]) -> String {
+/// "1500", "500K", "1.5M", "2G" (binary units) → bytes.
+pub fn parse_size(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let split = s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(split);
+    let mult: u64 = match unit.to_ascii_uppercase().trim_end_matches("IB").trim_end_matches('B') {
+        "" => 1,
+        "K" => 1 << 10,
+        "M" => 1 << 20,
+        "G" => 1 << 30,
+        "T" => 1 << 40,
+        _ => bail!("bad size \"{s}\"; use e.g. 500K, 1M, 2G"),
+    };
+    let n: f64 = num.trim().parse().map_err(|_| anyhow::anyhow!("bad size \"{s}\""))?;
+    anyhow::ensure!(n >= 0.0, "size can't be negative");
+    Ok((n * mult as f64) as u64)
+}
+
+/// 64 hex chars → 32 bytes.
+pub fn parse_hex32(s: &str) -> Option<Vec<u8>> {
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
+    }
+    (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+pub fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
@@ -56,7 +82,7 @@ pub fn resolve_location(db: &Connection, spec: &str) -> Result<(i64, String, Vec
 
 pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
     let mut st = db.prepare(
-        "SELECT v.label, v.fstype, d.serial, v.uuid, v.last_mount,
+        "SELECT v.label, v.fstype, d.serial, v.uuid, coalesce(d.location, '-'),
            (SELECT count(*) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT coalesce(sum(size), 0) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT datetime(max(finished), 'unixepoch', 'localtime') FROM scan s WHERE s.volume_id = v.id)
@@ -69,18 +95,18 @@ pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
             r.get::<_, i64>(5)?.to_string(),
             human(r.get::<_, i64>(6)? as u64),
             r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "never".into()),
+            r.get(4)?,
             r.get(3)?,
             r.get(2)?,
-            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
         ])
     })?;
     let rows: Vec<[String; 8]> = rows.collect::<Result<_, _>>()?;
-    let head = ["LABEL", "FS", "FILES", "SIZE", "LAST SCAN", "UUID", "DEVICE", "LAST MOUNT"].map(String::from);
+    let head = ["LABEL", "FS", "FILES", "SIZE", "LAST SCAN", "LOCATION", "UUID", "DEVICE"].map(String::from);
     table(w, std::iter::once(&head).chain(&rows), &[2, 3])
 }
 
 /// Print aligned columns; `right` lists right-aligned column indexes.
-fn table<'a, const N: usize>(
+pub fn table<'a, const N: usize>(
     w: &mut dyn Write,
     rows: impl Iterator<Item = &'a [String; N]> + Clone,
     right: &[usize],
@@ -256,6 +282,17 @@ mod tests {
         let mut v = Vec::new();
         f(&mut v).unwrap();
         String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn parses_sizes_and_hashes() {
+        assert_eq!(parse_size("1500").unwrap(), 1500);
+        assert_eq!(parse_size("500K").unwrap(), 512_000);
+        assert_eq!(parse_size("1.5m").unwrap(), 1_572_864);
+        assert_eq!(parse_size("2GiB").unwrap(), 2 << 30);
+        assert!(parse_size("3X").is_err() && parse_size("-1").is_err() && parse_size("M").is_err());
+        assert_eq!(parse_hex32(&"0aFF".repeat(16)).unwrap()[..2], [0x0a, 0xff]);
+        assert!(parse_hex32("abc").is_none() && parse_hex32(&"zz".repeat(32)).is_none());
     }
 
     #[test]

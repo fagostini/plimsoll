@@ -186,11 +186,14 @@ pub fn identify(path: &Path, label: Option<String>) -> Result<Volume> {
             (u, true)
         }
     };
-    let device_serial = match props.get("ID_SERIAL") {
-        Some(s) => s.clone(),
-        // ponytail: loop images count as their own device; should be the backing file's disk
-        None if from_marker && !m.source.starts_with("/dev/") => format!("net:{}", m.source),
-        None => format!("fs:{uuid}"),
+    let device_serial = match (props.get("ID_SERIAL"), props.get("ID_PART_TABLE_UUID")) {
+        (Some(s), _) => s.clone(),
+        // No serial (some USB enclosures, loop images): partitions of one disk
+        // share their partition table's UUID, so they still count as one device.
+        (None, Some(pt)) => format!("pt:{pt}"),
+        // ponytail: an unpartitioned loop image counts as its own device; should be the backing file's disk
+        (None, None) if from_marker && !m.source.starts_with("/dev/") => format!("net:{}", m.source),
+        (None, None) => format!("fs:{uuid}"),
     };
     let label = label
         .or_else(|| props.get("ID_FS_LABEL").cloned())
