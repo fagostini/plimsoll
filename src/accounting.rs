@@ -21,7 +21,7 @@ pub struct Req {
 }
 
 impl Req {
-    fn max(self, o: Req) -> Req {
+    pub fn max(self, o: Req) -> Req {
         Req { copies: self.copies.max(o.copies), locations: self.locations.max(o.locations) }
     }
 }
@@ -74,17 +74,17 @@ impl Policy {
     pub fn parse(s: &str) -> Result<Policy> {
         let t: PolicyToml = toml::from_str(s)?;
         let d = t.default.unwrap_or(ReqToml { copies: None, locations: None });
-        let default = Req { copies: d.copies.unwrap_or(2), locations: d.locations.unwrap_or(1) };
+        let copies = d.copies.unwrap_or(2);
+        let default = Req { copies, locations: d.locations.unwrap_or(1).min(copies) };
         let rules = t
             .rule
             .into_iter()
             .map(|r| {
                 // '*' stays within one folder; '**' crosses folders.
                 let g = GlobBuilder::new(r.glob.trim_start_matches('/')).literal_separator(true).build()?;
-                let req = Req {
-                    copies: r.copies.unwrap_or(default.copies),
-                    locations: r.locations.unwrap_or(default.locations),
-                };
+                let copies = r.copies.unwrap_or(default.copies);
+                // N copies can't be in more than N places; so `copies = 0` also means no location needed.
+                let req = Req { copies, locations: r.locations.unwrap_or(default.locations).min(copies) };
                 Ok((g.compile_matcher(), req))
             })
             .collect::<Result<_>>()?;
@@ -403,6 +403,13 @@ mod tests {
         let first = s.lines().nth(1).unwrap();
         assert!(first.starts_with("A1:/Photos  (1 file)"), "largest folder first: {s}");
         assert!(s.contains("A1:/Docs  (2 files)"), "{s}");
+    }
+
+    #[test]
+    fn locations_never_exceed_copies() {
+        let p = Policy::parse("default = { copies = 2, locations = 5 }\n[[rule]]\nglob = \"tmp/**\"\ncopies = 0").unwrap();
+        assert_eq!(p.require(b"x"), Req { copies: 2, locations: 2 });
+        assert_eq!(p.require(b"tmp/a"), Req { copies: 0, locations: 0 });
     }
 
     #[test]

@@ -1,5 +1,6 @@
 mod accounting;
 mod query;
+mod retire;
 mod scan;
 mod store;
 mod volume;
@@ -72,6 +73,22 @@ enum Cmd {
     },
     /// Show or set where a volume's disk is kept (e.g. home, offsite); "" clears it
     Location { volume: String, name: Option<String> },
+    /// Can this volume be wiped? Exit 0 only if every file keeps its required copies elsewhere
+    Retire {
+        volume: String,
+        /// Also retire the other partitions on the same disk
+        #[arg(long)]
+        whole_disk: bool,
+        /// Only trust copies read back (hashed or verified) within this many days
+        #[arg(long, default_value_t = 180)]
+        max_age: u32,
+        /// Require a complete scan of the retired volume within this many days
+        #[arg(long, default_value_t = 7)]
+        scan_age: u32,
+        /// List every problem file, not just the first 20 per section
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -145,6 +162,15 @@ fn main() -> Result<()> {
                 list_files: files,
             };
             if accounting::at_risk(&db, &policy, &f, &mut out)? > 0 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Retire { volume, whole_disk, max_age, scan_age, all } => {
+            let db = ledger()?;
+            let policy = accounting::Policy::load(&policy_path)?;
+            let id = vol_id(&db, Some(volume))?.expect("name given");
+            let o = retire::Opts { whole_disk, max_age_days: max_age, scan_age_days: scan_age, show_all: all };
+            if !retire::retire(&db, &policy, id, &o, &mut out)? {
                 std::process::exit(1);
             }
         }
