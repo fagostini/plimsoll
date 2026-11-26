@@ -39,7 +39,6 @@ Pending work after v0.1.0 (2026-11-26). The spec lives in the thinktank repo (`0
 
 - [ ] Android helper app (Flutter, could reuse Hearth code): faster than MTP, real mtimes, scanning over Wi-Fi. Only if MTP proves too slow or flaky
 - [ ] "Make another copy": copy at-risk files to a chosen volume and verify them. First write feature, behind confirmation
-
 - [ ] Tags stored by content hash, so they follow files across copies (gap #4)
 - [ ] Content search on unplugged drives: full-text or embeddings in the catalog (gap #6)
 
