@@ -1,0 +1,13 @@
+# Install: cp contrib/plimsoll.service ~/.config/systemd/user/ && systemctl --user enable --now plimsoll
+[Unit]
+Description=Plimsoll: rescan and verify drives when they are plugged in
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.cargo/bin/plimsoll watch
+Restart=on-failure
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target

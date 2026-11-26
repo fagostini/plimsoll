@@ -6,6 +6,7 @@ mod verify;
 mod scan;
 mod store;
 mod volume;
+mod watch;
 
 use anyhow::{Context, Result};
 use query::human;
@@ -54,6 +55,16 @@ enum Cmd {
         /// Hashing threads [default: 1 on spinning disks, else CPU count]
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
+    },
+    /// Stay running: when a catalogued drive or phone is plugged in, rescan it, verify for
+    /// --budget, and send a desktop notification. Run as a systemd user service (contrib/plimsoll.service)
+    Watch {
+        /// Verify time per drive, per plug-in
+        #[arg(long, default_value = "10m")]
+        budget: String,
+        /// Handle what is plugged in now, then exit
+        #[arg(long)]
+        once: bool,
     },
     /// List catalogued volumes
     Volumes,
@@ -124,6 +135,10 @@ fn main() -> Result<()> {
     };
     let mut out = std::io::stdout().lock();
     match cli.cmd {
+        Cmd::Watch { budget, once } => {
+            query::parse_duration(&budget)?;
+            watch::watch(&db_path, &policy_path, &watch::Opts { budget, once })?
+        }
         Cmd::Volumes => query::volumes(&ledger()?, &mut out)?,
         Cmd::Find { pattern, volume } => {
             let db = ledger()?;
