@@ -245,7 +245,7 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
         writeln!(w, "Nothing at risk: every file meets the policy.")?;
     }
     if unhashed > 0 {
-        writeln!(w, "\n{unhashed} of these are not hashed yet and count as single copies until they are.")?;
+        writeln!(w, "\n{unhashed} of these are not hashed yet (or are cloud files with no scanned local twin) and count as single copies.")?;
     }
     // A catalog is a snapshot: say how old each one is.
     let mut st = db.prepare(
@@ -297,6 +297,16 @@ pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) 
     let (c, l) = (devices.len() as u32, locations.len() as u32);
     let verdict = if c >= req.copies && l >= req.locations { "meets policy" } else { "BELOW POLICY" };
     writeln!(w, "\n{c} of {} copies, {l} of {} locations: {verdict}", req.copies, req.locations)?;
+    // Same size in the cloud but a different provider hash: not a copy, but worth knowing.
+    let mut near = db.prepare(
+        "SELECT v.label, f.path FROM file f JOIN volume v ON v.id = f.volume_id
+         WHERE f.hash IS NULL AND f.sha1 IS NOT NULL AND f.state = 'ok'
+           AND f.size = (SELECT size FROM file WHERE hash = ?1 LIMIT 1) ORDER BY 1, 2",
+    )?;
+    for r in near.query_map([hash], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
+        let (label, path) = r?;
+        writeln!(w, "size match, different content (not counted): {label}:/{}", lossy(&path))?;
+    }
     Ok((c, verdict == "meets policy"))
 }
 

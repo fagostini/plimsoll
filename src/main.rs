@@ -1,4 +1,5 @@
 mod accounting;
+mod cloud;
 mod query;
 mod retire;
 mod verify;
@@ -29,7 +30,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Catalog a mounted volume, or a directory on it. Safe to interrupt and rerun.
+    /// Catalog a mounted volume or a directory on it, or an rclone remote (REMOTE:path; lists only, never downloads).
+    /// Safe to interrupt and rerun.
     Scan {
         path: PathBuf,
         /// Name for this volume (kept across rescans)
@@ -209,6 +211,15 @@ fn main() -> Result<()> {
                     writeln!(out, "{}", loc.as_deref().unwrap_or("-"))?;
                 }
             }
+        }
+        Cmd::Scan { path, label, .. } if !path.exists() && cloud::remote(&path.to_string_lossy(), None)?.is_some() => {
+            let explicit = label.is_some();
+            let vol = cloud::remote(&path.to_string_lossy(), label)?.expect("checked");
+            let mut db = store::open(&db_path)?;
+            let vol_id = store::upsert_volume(&db, &vol, explicit)?;
+            eprintln!("listing {} — volume \"{}\" ({})", path.display(), vol.label, vol.fstype);
+            let (files, gone, unmatched) = cloud::scan(&mut db, &vol, vol_id)?;
+            eprintln!("done: {files} files, {gone} gone, {unmatched} not matched to any scanned local file");
         }
         Cmd::Scan { path, label, excludes, jobs } => {
             let explicit = label.is_some();

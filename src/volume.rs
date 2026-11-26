@@ -40,6 +40,10 @@ impl Volume {
         matches!(self.fstype.as_str(), "mtp" | "afc")
     }
 
+    pub fn is_cloud(&self) -> bool {
+        self.fstype.starts_with("rclone:")
+    }
+
     pub fn coarse_mtime(&self) -> bool {
         matches!(self.fstype.as_str(), "vfat" | "msdos" | "cifs" | "smb3" | "mtp" | "afc") || self.fstype.starts_with("fuse")
     }

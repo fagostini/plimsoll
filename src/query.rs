@@ -60,10 +60,14 @@ pub fn parse_duration(s: &str) -> Result<std::time::Duration> {
 
 /// 64 hex chars → 32 bytes.
 pub fn parse_hex32(s: &str) -> Option<Vec<u8>> {
-    if s.len() != 64 || !s.is_ascii() {
+    parse_hex(s, 32)
+}
+
+pub fn parse_hex(s: &str, bytes: usize) -> Option<Vec<u8>> {
+    if s.len() != bytes * 2 || !s.is_ascii() {
         return None;
     }
-    (0..64).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
 pub fn lossy(b: &[u8]) -> String {

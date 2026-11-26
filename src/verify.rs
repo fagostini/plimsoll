@@ -53,7 +53,7 @@ enum Outcome {
     Missing,
     Same,
     Corrupt(String),
-    Edited { size: i64, mtime: i64, hash: [u8; 32] },
+    Edited { size: i64, mtime: i64, hash: [u8; 32], sha1: [u8; 20] },
     Changing,
     Error(std::io::Error),
 }
@@ -72,9 +72,9 @@ fn check(c: &Cand, coarse: bool, deadline: Option<Instant>) -> Outcome {
     let mt_same = if coarse { (mtime - c.mtime_ns).abs() < 2_000_000_000 } else { mtime == c.mtime_ns };
     let edited = size != c.size || !mt_same;
     match hash_file(&c.abs, size, mtime) {
-        Hashed::Ok(h) if edited => Outcome::Edited { size, mtime, hash: h },
-        Hashed::Ok(h) if h[..] == c.hash[..] => Outcome::Same,
-        Hashed::Ok(_) => Outcome::Corrupt("content changed, but size and modification time did not".into()),
+        Hashed::Ok(h, s) if edited => Outcome::Edited { size, mtime, hash: h, sha1: s },
+        Hashed::Ok(h, _) if h[..] == c.hash[..] => Outcome::Same,
+        Hashed::Ok(..) => Outcome::Corrupt("content changed, but size and modification time did not".into()),
         Hashed::Changed(..) => Outcome::Changing,
         Hashed::Err(e) if e.raw_os_error() == Some(EIO) => {
             Outcome::Corrupt(format!("read error ({e}); check the drive's health, e.g. `smartctl -H`"))
@@ -155,12 +155,12 @@ pub fn verify(
                 s.corrupt += 1;
                 bad.push((lossy(&c.rel), why, c.hash.clone(), c.id, c.inode));
             }
-            Outcome::Edited { size, mtime, hash } => {
+            Outcome::Edited { size, mtime, hash, sha1 } => {
                 db.prepare_cached(
-                    "UPDATE file SET size = ?2, mtime_ns = ?3, hash = ?4, hashed_at = ?5, verified_at = ?5, state = 'ok'
-                     WHERE id = ?1",
+                    "UPDATE file SET size = ?2, mtime_ns = ?3, hash = ?4, hashed_at = ?5, verified_at = ?5, state = 'ok',
+                     sha1 = ?6 WHERE id = ?1",
                 )?
-                .execute(params![c.id, size, mtime, hash.to_vec(), t])?;
+                .execute(params![c.id, size, mtime, hash.to_vec(), t, sha1.to_vec()])?;
                 s.edited += 1;
                 s.bytes += size as u64;
             }
