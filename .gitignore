@@ -1,1 +1,5 @@
 /target
+/dist
+/build-aux/flatpak/build
+/build-aux/flatpak/repo
+/build-aux/flatpak/.flatpak-builder

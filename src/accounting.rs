@@ -55,10 +55,7 @@ struct RuleToml {
 }
 
 pub fn default_policy_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
+    let base = crate::store::xdg("XDG_CONFIG_HOME", ".config");
     base.join("plimsoll/policy.toml")
 }
 

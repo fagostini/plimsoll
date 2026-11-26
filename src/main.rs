@@ -116,6 +116,14 @@ enum Cmd {
 }
 
 fn main() -> Result<()> {
+    // `plimsoll find … | head` closing the pipe early is not an error.
+    run().or_else(|e| match e.downcast_ref::<std::io::Error>() {
+        Some(io) if io.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        _ => Err(e),
+    })
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(store::default_path);
     let policy_path = cli.policy.unwrap_or_else(accounting::default_policy_path);

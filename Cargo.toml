@@ -2,6 +2,12 @@
 name = "plimsoll"
 version = "0.1.0"
 edition = "2024"
+description = "Offline ledger of every file on every drive you own, keyed by content: copies, at-risk files, safe-to-wipe checks, bit rot"
+license = "GPL-3.0-only"
+repository = "https://github.com/fagostini/plimsoll"
+readme = "README.md"
+keywords = ["backup", "catalog", "checksum", "nas", "bitrot"]
+categories = ["command-line-utilities", "filesystem"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -29,3 +35,32 @@ path = "src/main.rs"
 name = "plimsoll-gui"
 path = "src/bin/plimsoll-gui.rs"
 required-features = ["gui"]
+
+[profile.release]
+strip = true
+lto = "thin"
+
+[package.metadata.deb]
+maintainer = "Federico Agostini <1116545+fagostini@users.noreply.github.com>"
+copyright = "2026, Federico Agostini"
+section = "utils"
+# Slint dlopens its display stack, so $auto misses these.
+depends = "$auto, libxkbcommon0, libxkbcommon-x11-0, libegl1, libgl1, libwayland-client0, libwayland-egl1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libdbus-1-3"
+recommends = "rclone, gvfs-backends, libnotify-bin"
+features = ["gui"]
+extended-description = """\
+Plimsoll keeps an offline ledger of every file on every drive you own (external
+disks, phones, NAS shares and cloud remotes), keyed by content. It answers where
+every copy of a file is, which files are below your copy policy, whether a drive
+can be wiped safely, and which files have silently rotted. It never changes your
+files."""
+assets = [
+    ["target/release/plimsoll", "usr/bin/", "755"],
+    ["target/release/plimsoll-gui", "usr/bin/", "755"],
+    ["data/io.github.fagostini.Plimsoll.desktop", "usr/share/applications/", "644"],
+    ["data/io.github.fagostini.Plimsoll.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["data/io.github.fagostini.Plimsoll.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["contrib/plimsoll.service", "usr/lib/systemd/user/", "644"],
+    ["contrib/nas-agent.md", "usr/share/doc/plimsoll/", "644"],
+    ["README.md", "usr/share/doc/plimsoll/", "644"],
+]

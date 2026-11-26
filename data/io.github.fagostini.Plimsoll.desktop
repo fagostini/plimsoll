@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Plimsoll
+Comment=Know where every copy of every file is, across drives, phones, NAS and cloud
+Exec=plimsoll-gui
+Icon=io.github.fagostini.Plimsoll
+Terminal=false
+Categories=Utility;Archiving;FileTools;
+Keywords=backup;copies;catalog;drive;duplicate;bitrot;checksum;nas;
+StartupNotify=true
+StartupWMClass=plimsoll-gui

@@ -55,11 +55,19 @@ CREATE INDEX file_sha1 ON file(sha1);
 /// v1 → v2: SHA-1 next to BLAKE3, to match cloud copies by their provider hash.
 const V2: &str = "ALTER TABLE file ADD COLUMN sha1 BLOB; CREATE INDEX file_sha1 ON file(sha1);";
 
-pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("XDG_DATA_HOME")
+/// An XDG base dir. Inside Flatpak, the host's (Flatpak points XDG_* at ~/.var/app/…),
+/// so the app and the CLI share one ledger and one policy.
+pub fn xdg(var: &str, default: &str) -> PathBuf {
+    let host = std::env::var_os("FLATPAK_ID").is_some();
+    let var = if host { format!("HOST_{var}") } else { var.to_string() };
+    std::env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(default))
+}
+
+pub fn default_path() -> PathBuf {
+    let base = crate::store::xdg("XDG_DATA_HOME", ".local/share");
     base.join("plimsoll/ledger.db")
 }
 

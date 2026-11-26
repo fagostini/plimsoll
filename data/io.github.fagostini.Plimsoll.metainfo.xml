@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.fagostini.Plimsoll</id>
+  <name>Plimsoll</name>
+  <summary>Know where every copy of every file is</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <developer id="io.github.fagostini">
+    <name>Federico Agostini</name>
+  </developer>
+  <description>
+    <p>
+      Plimsoll keeps an offline ledger of every file on every drive you own (external disks,
+      phones, NAS shares and cloud remotes), keyed by content. It never changes your files.
+    </p>
+    <ul>
+      <li>Search and browse drives that are not plugged in</li>
+      <li>See how many copies of a file exist, and where</li>
+      <li>List files below your copy policy, largest folders first</li>
+      <li>Check whether a drive can be wiped without losing anything</li>
+      <li>Detect silent corruption and name a good copy to restore from</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.fagostini.Plimsoll.desktop</launchable>
+  <url type="homepage">https://github.com/fagostini/plimsoll</url>
+  <url type="bugtracker">https://github.com/fagostini/plimsoll/issues</url>
+  <content_rating type="oars-1.1"/>
+  <provides>
+    <binary>plimsoll</binary>
+    <binary>plimsoll-gui</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/fagostini/plimsoll/v0.1.0/data/screenshots/retire.png</image>
+      <caption>Checking whether a drive can be wiped</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-11-26">
+      <description><p>First release: CLI, desktop app, phones over USB, rclone cloud remotes, NAS agent.</p></description>
+    </release>
+  </releases>
+</component>

@@ -1,0 +1,45 @@
+app-id: io.github.fagostini.Plimsoll
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: plimsoll-gui
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Read every drive, phone (gvfs) and mount; Plimsoll never writes to them.
+  - --filesystem=host:ro
+  - --filesystem=xdg-run/gvfs:ro
+  # Drive serials and filesystem UUIDs (udev database).
+  - --filesystem=/run/udev:ro
+  # The ledger and copy policy, shared with the host CLI.
+  - --filesystem=xdg-data/plimsoll:create
+  - --filesystem=xdg-config/plimsoll:create
+  # ponytail: rclone remotes, `plimsoll watch` and marker files (--volume-root) are CLI-only
+  # here: they need host binaries or write access that this sandbox doesn't grant.
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/plimsoll/cargo
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: plimsoll
+    buildsystem: simple
+    build-commands:
+      - cargo --offline build --release --features gui
+      - install -Dm755 target/release/plimsoll target/release/plimsoll-gui -t /app/bin/
+      - install -Dm644 data/io.github.fagostini.Plimsoll.desktop -t /app/share/applications/
+      - install -Dm644 data/io.github.fagostini.Plimsoll.metainfo.xml -t /app/share/metainfo/
+      - install -Dm644 data/io.github.fagostini.Plimsoll.svg -t /app/share/icons/hicolor/scalable/apps/
+    sources:
+      # Release builds (and Flathub) pin a tag instead:
+      #   - type: git
+      #     url: https://github.com/fagostini/plimsoll.git
+      #     tag: v0.1.0
+      - type: dir
+        path: ../..
+        skip: [target, .flatpak-builder, build-aux/flatpak/build, build-aux/flatpak/repo]
+      - cargo-sources.json

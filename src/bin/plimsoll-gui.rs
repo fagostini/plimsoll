@@ -29,6 +29,7 @@ slint::slint! {
 
     export component App inherits Window {
         title: "Plimsoll";
+        icon: @image-url("../../data/io.github.fagostini.Plimsoll.svg");
         preferred-width: 1100px;
         preferred-height: 720px;
 
