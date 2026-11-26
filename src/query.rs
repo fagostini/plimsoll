@@ -109,15 +109,23 @@ pub fn resolve_location(db: &Connection, spec: &str) -> Result<(i64, String, Vec
 }
 
 pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
+    let rows = volume_rows(db)?;
+    let head = ["LABEL", "FS", "FILES", "SIZE", "LAST SCAN", "LOCATION", "UUID", "DEVICE"].map(String::from);
+    table(w, std::iter::once(&head).chain(rows.iter().map(|r| &r.1)), &[2, 3])
+}
+
+/// (volume id, [label, fs, files, size, last scan, location, uuid, device, last mount]).
+pub fn volume_rows(db: &Connection) -> Result<Vec<(i64, [String; 8], String)>> {
     let mut st = db.prepare(
         "SELECT v.label, v.fstype, d.serial, v.uuid, coalesce(d.location, '-'),
            (SELECT count(*) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT coalesce(sum(size), 0) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT datetime(max(finished), 'unixepoch', 'localtime') FROM scan s WHERE s.volume_id = v.id)
+           , v.id, coalesce(v.last_mount, '')
          FROM volume v JOIN device d ON d.id = v.device_id ORDER BY d.serial, v.label",
     )?;
     let rows = st.query_map([], |r| {
-        Ok([
+        Ok((r.get(8)?, [
             r.get::<_, String>(0)?,
             r.get(1)?,
             r.get::<_, i64>(5)?.to_string(),
@@ -126,11 +134,9 @@ pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
             r.get(4)?,
             r.get(3)?,
             r.get(2)?,
-        ])
+        ], r.get(9)?))
     })?;
-    let rows: Vec<[String; 8]> = rows.collect::<Result<_, _>>()?;
-    let head = ["LABEL", "FS", "FILES", "SIZE", "LAST SCAN", "LOCATION", "UUID", "DEVICE"].map(String::from);
-    table(w, std::iter::once(&head).chain(&rows), &[2, 3])
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Print aligned columns; `right` lists right-aligned column indexes.
@@ -158,6 +164,15 @@ pub fn table<'a, const N: usize>(
 
 /// Glob on the file name, or on the whole path if the pattern contains '/'.
 pub fn find(db: &Connection, pattern: &str, volume: Option<i64>, w: &mut dyn Write) -> Result<u64> {
+    let rows = find_rows(db, pattern, volume, usize::MAX)?;
+    for [loc, size, mtime] in &rows {
+        writeln!(w, "{loc}  {size}  {mtime}")?;
+    }
+    Ok(rows.len() as u64)
+}
+
+/// [VOLUME:/path, size, mtime] of up to `limit` matches.
+pub fn find_rows(db: &Connection, pattern: &str, volume: Option<i64>, limit: usize) -> Result<Vec<[String; 3]>> {
     let on_path = pattern.contains('/');
     let glob = globset::GlobBuilder::new(pattern.trim_start_matches('/'))
         .case_insensitive(true)
@@ -172,17 +187,19 @@ pub fn find(db: &Connection, pattern: &str, volume: Option<i64>, w: &mut dyn Wri
          ORDER BY v.label, f.path",
     )?;
     let mut rows = st.query(params![volume])?;
-    let mut n = 0;
+    let mut out = Vec::new();
     while let Some(r) = rows.next()? {
+        if out.len() >= limit {
+            break;
+        }
         let path = lossy(&r.get::<_, Vec<u8>>(1)?);
         let subject = if on_path { path.as_str() } else { path.rsplit('/').next().unwrap_or(&path) };
         if glob.is_match(subject) {
-            n += 1;
             let label: String = r.get(0)?;
-            writeln!(w, "{label}:/{path}  {}  {}", human(r.get::<_, i64>(2)? as u64), r.get::<_, String>(3)?)?;
+            out.push([format!("{label}:/{path}"), human(r.get::<_, i64>(2)? as u64), r.get::<_, String>(3)?]);
         }
     }
-    Ok(n)
+    Ok(out)
 }
 
 pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()> {
@@ -200,6 +217,11 @@ pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()
         return Ok(());
     }
 
+    table(w, ls_rows(db, vol, dir)?.iter(), &[1])
+}
+
+/// Children of a catalogued directory: [name (dirs end in '/'), size, "N files", mtime].
+pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8]) -> Result<Vec<[String; 4]>> {
     // Children: a blob range [dir/, dir0) uses the (volume_id, path) index. '0' is '/' + 1.
     let (lo, hi) = if dir.is_empty() {
         (Vec::new(), vec![0xff; 1])
@@ -239,7 +261,7 @@ pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()
     for (name, (size, mtime)) in files {
         out.push([lossy(&name), human(size), String::new(), mtime]);
     }
-    table(w, out.iter(), &[1])
+    Ok(out)
 }
 
 fn csv(field: &str) -> String {

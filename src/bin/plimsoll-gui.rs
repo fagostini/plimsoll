@@ -1,0 +1,552 @@
+//! Desktop app: the CLI's flows (volumes, scan, verify, browse, find, copies,
+//! location, at-risk, retire, export) on top of the same library.
+//! Scans and verifies run as `plimsoll` child processes, like `plimsoll watch`.
+
+use anyhow::{Context, Result};
+use plimsoll::{accounting, query, retire, store};
+use rusqlite::{Connection, OptionalExtension, params};
+use slint::{ModelRc, SharedString, StandardListViewItem, VecModel};
+use std::cell::RefCell;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+
+slint::slint! {
+    #[edition = "1.19"]
+    import { Button, LineEdit, StandardTableView, TabWidget, ComboBox, CheckBox, ScrollView, HorizontalBox, VerticalBox } from "std-widgets.slint";
+
+    export global Mono {
+        in property <string> family: "monospace";
+    }
+
+    component Report inherits ScrollView {
+        in property <string> text;
+        content-width: max(self.width, t.preferred-width + 16px);
+        content-height: max(self.height, t.preferred-height + 16px);
+        t := Text { x: 8px; y: 8px; text: root.text; font-family: Mono.family; }
+    }
+
+    export component App inherits Window {
+        title: "Plimsoll";
+        preferred-width: 1100px;
+        preferred-height: 720px;
+
+        in property <string> status;
+        in property <bool> busy;
+        in property <[string]> volume-names;      // for the combo boxes; index 0 = "All volumes"
+
+        // Volumes
+        in property <[[StandardListViewItem]]> volumes;
+        in-out property <int> vol-row: -1;
+        in property <string> vol-report;
+        in-out property <string> location-text;
+        in-out property <string> scan-path;
+        in-out property <string> scan-label;
+        callback refresh();
+        callback pick-folder();
+        callback scan-new(string, string);
+        callback rescan(int);
+        callback verify(int);
+        callback set-location(int, string);
+        callback export(int);
+        callback vol-selected(int);
+
+        // Browse
+        in-out property <string> where;
+        in-out property <string> pattern;
+        in property <[[StandardListViewItem]]> entries;
+        in-out property <int> entry-row: -1;
+        in property <string> details;
+        callback go(string);
+        callback up();
+        callback open(int);
+        callback find(string);
+        callback entry-selected(int);
+
+        // At risk
+        in-out property <int> risk-volume: 0;
+        in-out property <string> min-size: "1";
+        in-out property <bool> per-file;
+        in property <string> risk-report;
+        callback at-risk(int, string, bool);
+
+        // Retire
+        in-out property <int> retire-volume: 1;
+        in-out property <bool> whole-disk;
+        in property <string> retire-verdict;
+        in property <bool> retire-safe;
+        in property <string> retire-report;
+        callback retire(int, bool);
+
+        VerticalBox {
+            TabWidget {
+                Tab {
+                    title: "Volumes";
+                    VerticalBox {
+                        StandardTableView {
+                            vertical-stretch: 2;
+                            columns: [{ title: "Label" }, { title: "FS" }, { title: "Files" }, { title: "Size" },
+                                      { title: "Last scan" }, { title: "Location" }, { title: "UUID" }, { title: "Device" }];
+                            rows: root.volumes;
+                            current-row <=> root.vol-row;
+                            current-row-changed(i) => { root.vol-selected(i); }
+                        }
+                        HorizontalBox {
+                            Button { text: "Rescan"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.rescan(root.vol-row); } }
+                            Button { text: "Verify"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.verify(root.vol-row); } }
+                            Button { text: "Export CSV…"; enabled: root.vol-row >= 0; clicked => { root.export(root.vol-row); } }
+                            LineEdit { placeholder-text: "Location (home, offsite…)"; text <=> root.location-text; }
+                            Button { text: "Set location"; enabled: root.vol-row >= 0; clicked => { root.set-location(root.vol-row, root.location-text); } }
+                        }
+                        HorizontalBox {
+                            LineEdit { placeholder-text: "Drive or folder to catalog, or rclone REMOTE:path"; text <=> root.scan-path; }
+                            Button { text: "Choose…"; clicked => { root.pick-folder(); } }
+                            LineEdit { placeholder-text: "Label (optional)"; text <=> root.scan-label; width: 180px; }
+                            Button { text: "Scan"; primary: true; enabled: root.scan-path != "" && !root.busy; clicked => { root.scan-new(root.scan-path, root.scan-label); } }
+                        }
+                        Report { text: root.vol-report; vertical-stretch: 1; }
+                    }
+                }
+                Tab {
+                    title: "Browse";
+                    VerticalBox {
+                        HorizontalBox {
+                            Button { text: "Up"; clicked => { root.up(); } }
+                            LineEdit { placeholder-text: "VOLUME:/path"; text <=> root.where; accepted(s) => { root.go(s); } }
+                            LineEdit { placeholder-text: "Find: *.jpg, IMG_2014*, Photos/**/*.cr2"; text <=> root.pattern; accepted(s) => { root.find(s); } width: 320px; }
+                            Button { text: "Find"; clicked => { root.find(root.pattern); } }
+                        }
+                        StandardTableView {
+                            vertical-stretch: 2;
+                            columns: [{ title: "Name", min-width: 420px }, { title: "Size" }, { title: "Files" }, { title: "Modified", min-width: 160px }];
+                            rows: root.entries;
+                            current-row <=> root.entry-row;
+                            current-row-changed(i) => { root.entry-selected(i); }
+                            row-pointer-event(i, e, p) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.open(i); } }
+                        }
+                        Text { text: "Double-click a folder to open it; select a file to see its copies."; color: #888; }
+                        Report { text: root.details; vertical-stretch: 1; }
+                    }
+                }
+                Tab {
+                    title: "At risk";
+                    VerticalBox {
+                        HorizontalBox {
+                            ComboBox { model: root.volume-names; current-index <=> root.risk-volume; }
+                            Text { text: "Ignore files smaller than"; vertical-alignment: center; }
+                            LineEdit { text <=> root.min-size; width: 80px; }
+                            CheckBox { text: "One line per file"; checked <=> root.per-file; }
+                            Button { text: "Check"; primary: true; clicked => { root.at-risk(root.risk-volume, root.min-size, root.per-file); } }
+                        }
+                        Report { text: root.risk-report; }
+                    }
+                }
+                Tab {
+                    title: "Retire";
+                    VerticalBox {
+                        Text { text: "Can this drive be wiped? Safe only if every file keeps its required copies elsewhere, recently verified."; wrap: word-wrap; }
+                        HorizontalBox {
+                            ComboBox { model: root.volume-names; current-index <=> root.retire-volume; }
+                            CheckBox { text: "Whole disk (all its partitions)"; checked <=> root.whole-disk; }
+                            Button { text: "Check"; primary: true; enabled: root.retire-volume > 0; clicked => { root.retire(root.retire-volume, root.whole-disk); } }
+                        }
+                        if root.retire-verdict != "": Rectangle {
+                            height: 48px;
+                            border-radius: 6px;
+                            background: root.retire-safe ? #2e7d32 : #c62828;
+                            Text { text: root.retire-verdict; color: white; font-size: 18px; font-weight: 700; }
+                        }
+                        Report { text: root.retire-report; }
+                    }
+                }
+            }
+            Text { text: root.status; color: #888; overflow: elide; }
+        }
+    }
+}
+
+struct Vol {
+    id: i64,
+    label: String,
+    mount: String,
+}
+
+#[derive(Default)]
+struct State {
+    vols: Vec<Vol>,
+    /// Browsing (volume id, label, dir) — or None while showing find results.
+    at: Option<(i64, String, Vec<u8>)>,
+    /// Row names: entry names while browsing, full VOLUME:/path for find results.
+    names: Vec<String>,
+}
+
+fn rows<const N: usize>(rows: impl IntoIterator<Item = [String; N]>) -> ModelRc<ModelRc<StandardListViewItem>> {
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|r| ModelRc::new(VecModel::from(r.iter().map(|c| StandardListViewItem::from(c.as_str())).collect::<Vec<_>>())))
+        .collect();
+    ModelRc::new(VecModel::from(rows))
+}
+
+fn text(f: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> String {
+    let mut out = Vec::new();
+    match f(&mut out) {
+        Ok(()) => String::from_utf8_lossy(&out).into_owned(),
+        Err(e) => format!("{}\nerror: {e:#}", String::from_utf8_lossy(&out)),
+    }
+}
+
+fn main() -> Result<()> {
+    let db_path = std::env::var_os("PLIMSOLL_DB").map(PathBuf::from).unwrap_or_else(store::default_path);
+    let policy_path = std::env::var_os("PLIMSOLL_POLICY").map(PathBuf::from).unwrap_or_else(accounting::default_policy_path);
+    let cli = std::env::current_exe()?.with_file_name("plimsoll");
+
+    let ui = App::new()?;
+    // The renderer doesn't resolve the generic "monospace"; name a font each OS ships.
+    let mono = if cfg!(target_os = "macos") { "Menlo" } else if cfg!(windows) { "Consolas" } else { "DejaVu Sans Mono" };
+    ui.global::<Mono>().set_family(mono.into());
+    let st = Rc::new(RefCell::new(State::default()));
+    let ledger = {
+        let p = db_path.clone();
+        move || -> Result<Connection> {
+            anyhow::ensure!(p.exists(), "no ledger yet: catalog a drive with Scan");
+            store::open(&p)
+        }
+    };
+    let policy = {
+        let p = policy_path.clone();
+        move || accounting::Policy::load(&p)
+    };
+
+    // --- Volumes ---
+    let refresh = {
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move || {
+            let ui = ui.unwrap();
+            match ledger().and_then(|db| query::volume_rows(&db)) {
+                Ok(v) => {
+                    let mut s = st.borrow_mut();
+                    s.vols = v.iter().map(|(id, r, m)| Vol { id: *id, label: r[0].clone(), mount: m.clone() }).collect();
+                    let names: Vec<SharedString> =
+                        std::iter::once("All volumes".into()).chain(s.vols.iter().map(|v| v.label.as_str().into())).collect();
+                    ui.set_volume_names(ModelRc::new(VecModel::from(names)));
+                    ui.set_volumes(rows(v.into_iter().map(|(_, r, _)| r)));
+                    ui.set_status(format!("{} volumes in {}", s.vols.len(), db_path.display()).into());
+                }
+                Err(e) => ui.set_status(format!("{e:#}").into()),
+            }
+        }
+    };
+    refresh();
+    ui.on_refresh(refresh.clone());
+
+    // Runs `plimsoll ARGS…` in the background; stderr's last line is the status, stdout the report.
+    let run = {
+        let ui = ui.as_weak();
+        move |args: Vec<String>| {
+            let handle = ui.clone();
+            ui.unwrap().set_busy(true);
+            ui.unwrap().set_vol_report(format!("plimsoll {}\n", args.join(" ")).into());
+            let cli = cli.clone();
+            std::thread::spawn(move || {
+                let set = |status: String, report: Option<String>, done: bool| {
+                    let _ = handle.upgrade_in_event_loop(move |ui| {
+                        if done {
+                            ui.set_busy(false);
+                            ui.invoke_refresh();
+                        }
+                        ui.set_status(status.into());
+                        if let Some(r) = report {
+                            ui.set_vol_report(r.into());
+                        }
+                    });
+                };
+                let child = Command::new(&cli).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+                let mut child = match child {
+                    Ok(c) => c,
+                    Err(e) => return set(format!("cannot run {}: {e}", cli.display()), None, true),
+                };
+                let mut out = child.stdout.take().expect("piped");
+                let out = std::thread::spawn(move || {
+                    let mut s = String::new();
+                    let _ = out.read_to_string(&mut s);
+                    s
+                });
+                let (mut err, mut log, mut line) = (child.stderr.take().expect("piped"), String::new(), Vec::new());
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = err.read(&mut buf) {
+                    for &b in &buf[..n] {
+                        if b == b'\r' || b == b'\n' {
+                            let l = String::from_utf8_lossy(&line).replace("\x1b[K", "");
+                            if !l.trim().is_empty() {
+                                if b == b'\n' {
+                                    log.push_str(&l);
+                                    log.push('\n');
+                                }
+                                set(l, None, false);
+                            }
+                            line.clear();
+                        } else {
+                            line.push(b);
+                        }
+                    }
+                }
+                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                let report = format!("plimsoll {}\n\n{log}{}", args.join(" "), out.join().unwrap_or_default());
+                let verdict = match code {
+                    0 => "done".to_string(),
+                    1 => "done: problems found (see report)".to_string(),
+                    c => format!("finished with errors (exit {c}; see report)"),
+                };
+                set(verdict, Some(report), true);
+            });
+        }
+    };
+    let run = Rc::new(run);
+
+    ui.on_pick_folder({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Drive or folder to catalog").pick_folder() {
+                ui.unwrap().set_scan_path(dir.to_string_lossy().into_owned().into());
+            }
+        }
+    });
+    ui.on_scan_new({
+        let run = run.clone();
+        move |path, label| {
+            let mut a = vec!["scan".to_string(), path.to_string()];
+            if !label.trim().is_empty() {
+                a.extend(["--label".into(), label.trim().to_string()]);
+            }
+            run(a);
+        }
+    });
+    let mount_of = {
+        let st = st.clone();
+        move |row: i32| st.borrow().vols.get(row as usize).map(|v| v.mount.clone())
+    };
+    ui.on_rescan({
+        let (run, mount_of, ui) = (run.clone(), mount_of.clone(), ui.as_weak());
+        move |row| match mount_of(row) {
+            Some(m) if !m.contains(':') && !std::path::Path::new(&m).is_dir() => {
+                ui.unwrap().set_status(format!("{m} is not mounted; plug the drive in first").into())
+            }
+            Some(m) => run(vec!["scan".into(), m]),
+            None => {}
+        }
+    });
+    ui.on_verify({
+        let (run, mount_of, ui) = (run.clone(), mount_of.clone(), ui.as_weak());
+        move |row| match mount_of(row) {
+            Some(m) if m.contains(':') => ui.unwrap().set_status("cloud copies are checked by rescanning (provider hashes)".into()),
+            Some(m) if !std::path::Path::new(&m).is_dir() => ui.unwrap().set_status(format!("{m} is not mounted").into()),
+            Some(m) => run(vec!["verify".into(), m]),
+            None => {}
+        }
+    });
+    ui.on_vol_selected({
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |row| {
+            let Some(id) = st.borrow().vols.get(row as usize).map(|v| v.id) else { return };
+            let loc: Option<String> = ledger()
+                .and_then(|db| {
+                    Ok(db.query_row(
+                        "SELECT location FROM device WHERE id = (SELECT device_id FROM volume WHERE id = ?1)",
+                        [id],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap_or(None);
+            ui.unwrap().set_location_text(loc.unwrap_or_default().into());
+        }
+    });
+    ui.on_set_location({
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |row, loc| {
+            let Some(id) = st.borrow().vols.get(row as usize).map(|v| v.id) else { return };
+            let loc = Some(loc.trim().to_string()).filter(|s| !s.is_empty());
+            let r = ledger().and_then(|db| {
+                Ok(db.execute(
+                    "UPDATE device SET location = ?2 WHERE id = (SELECT device_id FROM volume WHERE id = ?1)",
+                    params![id, loc],
+                )?)
+            });
+            let ui = ui.unwrap();
+            match r {
+                Ok(_) => ui.invoke_refresh(),
+                Err(e) => ui.set_status(format!("{e:#}").into()),
+            }
+        }
+    });
+    ui.on_export({
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |row| {
+            let Some((id, label)) = st.borrow().vols.get(row as usize).map(|v| (v.id, v.label.clone())) else { return };
+            let Some(file) = rfd::FileDialog::new().set_file_name(format!("{label}.csv")).save_file() else { return };
+            let r = ledger().and_then(|db| {
+                let mut w = std::io::BufWriter::new(std::fs::File::create(&file)?);
+                query::export(&db, Some(id), &mut w)
+            });
+            ui.unwrap().set_status(match r {
+                Ok(()) => format!("exported {label} to {}", file.display()).into(),
+                Err(e) => format!("{e:#}").into(),
+            });
+        }
+    });
+
+    // --- Browse ---
+    let show_dir = {
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |loc: &str| {
+            let ui = ui.unwrap();
+            let r = ledger().and_then(|db| {
+                let (id, label, dir) = query::resolve_location(&db, loc)?;
+                let entries = query::ls_rows(&db, id, &dir)?;
+                Ok((id, label, dir, entries))
+            });
+            match r {
+                Ok((id, label, dir, entries)) => {
+                    let mut s = st.borrow_mut();
+                    s.names = entries.iter().map(|e| e[0].clone()).collect();
+                    ui.set_where(format!("{label}:/{}", query::lossy(&dir)).into());
+                    s.at = Some((id, label, dir));
+                    ui.set_entries(rows(entries));
+                    ui.set_entry_row(-1);
+                    ui.set_details("".into());
+                }
+                Err(e) => ui.set_status(format!("{e:#}").into()),
+            }
+        }
+    };
+    let show_dir = Rc::new(show_dir);
+    let first = st.borrow().vols.first().map(|v| format!("{}:/", v.label));
+    if let Some(loc) = first {
+        show_dir(&loc);
+    }
+    ui.on_go({
+        let show_dir = show_dir.clone();
+        move |loc| show_dir(&loc)
+    });
+    ui.on_up({
+        let (st, show_dir) = (st.clone(), show_dir.clone());
+        move || {
+            let Some((_, label, dir)) = st.borrow().at.clone() else { return };
+            let parent = dir.rsplitn(2, |&c| c == b'/').nth(1).unwrap_or_default();
+            show_dir(&format!("{label}:/{}", query::lossy(parent)));
+        }
+    });
+    // Selected row → full VOLUME:/path, and whether it is a folder.
+    let target = {
+        let st = st.clone();
+        move |row: i32| -> Option<(String, bool)> {
+            let s = st.borrow();
+            let name = s.names.get(row as usize)?;
+            Some(match &s.at {
+                Some((_, label, dir)) => {
+                    let sep = if dir.is_empty() { "" } else { "/" };
+                    (format!("{label}:/{}{sep}{}", query::lossy(dir), name.trim_end_matches('/')), name.ends_with('/'))
+                }
+                None => (name.clone(), false),
+            })
+        }
+    };
+    ui.on_open({
+        let (target, show_dir) = (target.clone(), show_dir.clone());
+        let last = RefCell::new((-1, std::time::Instant::now()));
+        move |row| {
+            // Slint reports single presses (each one twice, from nested rows); a second
+            // press on the same row 30–400 ms later is a double-click.
+            let (r, t) = *last.borrow();
+            let gap = t.elapsed().as_millis();
+            if r == row && gap < 30 {
+                return;
+            }
+            let double = r == row && gap < 400;
+            *last.borrow_mut() = (row, std::time::Instant::now());
+            if double && let Some((loc, true)) = target(row) {
+                show_dir(&loc);
+            }
+        }
+    });
+    ui.on_entry_selected({
+        let (ui, target, ledger, policy) = (ui.as_weak(), target.clone(), ledger.clone(), policy.clone());
+        move |row| {
+            let Some((loc, is_dir)) = target(row) else { return };
+            if is_dir {
+                return ui.unwrap().set_details("".into());
+            }
+            let report = text(|w| {
+                let db = ledger()?;
+                let (id, _, path) = query::resolve_location(&db, &loc)?;
+                let hash: Option<Vec<u8>> = db
+                    .query_row("SELECT hash FROM file WHERE volume_id = ?1 AND path = ?2", params![id, path], |r| r.get(0))
+                    .optional()?
+                    .flatten();
+                let hash = hash.context("not hashed yet; rescan its volume")?;
+                use std::io::Write;
+                writeln!(w, "{loc}\n")?;
+                accounting::copies(&db, &policy()?, &hash, w)?;
+                Ok(())
+            });
+            ui.unwrap().set_details(report.into());
+        }
+    });
+    ui.on_find({
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |pat: SharedString| {
+            const LIMIT: usize = 5000;
+            let ui = ui.unwrap();
+            match ledger().and_then(|db| query::find_rows(&db, &pat, None, LIMIT)) {
+                Ok(found) => {
+                    let mut s = st.borrow_mut();
+                    s.at = None;
+                    s.names = found.iter().map(|r| r[0].clone()).collect();
+                    let more = if found.len() == LIMIT { " (first 5000)" } else { "" };
+                    ui.set_status(format!("{} matches{more}", found.len()).into());
+                    ui.set_entries(rows(found.into_iter().map(|[a, b, c]| [a, b, String::new(), c])));
+                    ui.set_entry_row(-1);
+                    ui.set_details("".into());
+                }
+                Err(e) => ui.set_status(format!("{e:#}").into()),
+            }
+        }
+    });
+
+    // --- At risk / Retire ---
+    let vol_at = {
+        let st = st.clone();
+        move |i: i32| if i <= 0 { None } else { st.borrow().vols.get(i as usize - 1).map(|v| v.id) }
+    };
+    ui.on_at_risk({
+        let (ui, ledger, policy, vol_at) = (ui.as_weak(), ledger.clone(), policy.clone(), vol_at.clone());
+        move |vol, min: SharedString, per_file| {
+            let report = text(|w| {
+                let f = accounting::Filter { volume: vol_at(vol), min_size: query::parse_size(&min)?, list_files: per_file };
+                accounting::at_risk(&ledger()?, &policy()?, &f, w)?;
+                Ok(())
+            });
+            ui.unwrap().set_risk_report(report.into());
+        }
+    });
+    ui.on_retire({
+        let (ui, ledger, policy, vol_at) = (ui.as_weak(), ledger.clone(), policy.clone(), vol_at.clone());
+        move |vol, whole_disk| {
+            let Some(id) = vol_at(vol) else { return };
+            let mut safe = false;
+            let report = text(|w| {
+                let o = retire::Opts { whole_disk, max_age_days: 180, scan_age_days: 7, show_all: true };
+                safe = retire::retire(&ledger()?, &policy()?, id, &o, w)?;
+                Ok(())
+            });
+            let ui = ui.unwrap();
+            ui.set_retire_safe(safe);
+            ui.set_retire_verdict(if safe { "Safe to wipe" } else { "NOT safe to wipe" }.into());
+            ui.set_retire_report(report.into());
+        }
+    });
+
+    ui.run()?;
+    Ok(())
+}

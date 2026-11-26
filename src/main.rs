@@ -1,12 +1,4 @@
-mod accounting;
-mod cloud;
-mod query;
-mod retire;
-mod verify;
-mod scan;
-mod store;
-mod volume;
-mod watch;
+use plimsoll::{accounting, cloud, query, retire, scan, store, verify, volume, watch};
 
 use anyhow::{Context, Result};
 use query::human;
