@@ -80,7 +80,9 @@ pub fn now() -> i64 {
 /// Insert or refresh device + volume rows; returns volume id.
 /// An auto-detected label never overwrites one the user set with --label.
 pub fn upsert_volume(db: &Connection, v: &Volume, label_explicit: bool) -> Result<i64> {
-    db.execute("INSERT INTO device(serial) VALUES (?1) ON CONFLICT(serial) DO NOTHING", [&v.device_serial])?;
+    // Phones travel with you: a copy, but never an offsite one.
+    let loc = v.is_phone().then_some("mobile");
+    db.execute("INSERT INTO device(serial, location) VALUES (?1, ?2) ON CONFLICT(serial) DO NOTHING", params![v.device_serial, loc])?;
     let dev: i64 = db.query_row("SELECT id FROM device WHERE serial=?1", [&v.device_serial], |r| r.get(0))?;
 
     let existing: Option<i64> =

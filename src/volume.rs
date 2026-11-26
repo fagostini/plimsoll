@@ -36,8 +36,12 @@ impl Volume {
     }
 
     /// FAT stores mtime with 2 s precision and SMB/FUSE may round it.
+    pub fn is_phone(&self) -> bool {
+        matches!(self.fstype.as_str(), "mtp" | "afc")
+    }
+
     pub fn coarse_mtime(&self) -> bool {
-        matches!(self.fstype.as_str(), "vfat" | "msdos" | "cifs" | "smb3") || self.fstype.starts_with("fuse")
+        matches!(self.fstype.as_str(), "vfat" | "msdos" | "cifs" | "smb3" | "mtp" | "afc") || self.fstype.starts_with("fuse")
     }
 }
 
@@ -140,6 +144,11 @@ pub fn identify(path: &Path, label: Option<String>) -> Result<Volume> {
     let path = fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mounts = parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo")?);
     let m = find_mount(&mounts, &path).context("path is not on any mounted filesystem")?;
+    match m.fstype.as_str() {
+        "fuse.gvfsd-fuse" => return gvfs(m, &path, label),
+        "fuse.ifuse" => anyhow::bail!("ifuse mounts carry no device id; open the iPhone in the file manager instead (gvfs, afc://)"),
+        _ => {}
+    }
 
     // Bind mounts expose a subdirectory (`root`) of the filesystem.
     let rel = m.root.join(path.strip_prefix(&m.mount_point)?);
@@ -212,6 +221,36 @@ pub fn identify(path: &Path, label: Option<String>) -> Result<Volume> {
     })
 }
 
+/// gvfs puts every backend under one FUSE mount: <gvfs>/mtp:host=<ID_SERIAL>/<storage>/…
+/// or <gvfs>/afc:host=<UDID>/… (iPhone camera roll). No fs UUID, and we never write to a phone,
+/// so the volume is keyed by device id + storage name.
+fn gvfs(m: &Mount, path: &Path, label: Option<String>) -> Result<Volume> {
+    let mut parts = path.strip_prefix(&m.mount_point)?.components();
+    let name = |c: Option<std::path::Component>| c.map(|c| c.as_os_str().to_string_lossy().into_owned());
+    let share = name(parts.next()).context("scan a phone's folder, not the gvfs root")?;
+    let (scheme, host) = share.split_once(":host=").with_context(|| format!("not a phone: {share}"))?;
+    let (storage, model) = match scheme {
+        "mtp" => {
+            let st = name(parts.next()).context("pick a storage on the phone, e.g. \"Internal shared storage\"")?;
+            (Some(st), host.rsplit_once('_').map_or(host, |(m, _)| m).replace('_', " "))
+        }
+        "afc" => (None, "iPhone".to_string()),
+        _ => anyhow::bail!("only phones (mtp, afc) are supported over gvfs, not {scheme}"),
+    };
+    let root = m.mount_point.join(&share).join(storage.as_deref().unwrap_or(""));
+    Ok(Volume {
+        uuid: format!("{scheme}:{host}/{}", storage.as_deref().unwrap_or("")),
+        device_serial: host.to_string(),
+        label: label.unwrap_or_else(|| format!("{model} {}", storage.as_deref().unwrap_or("")).trim().to_string()),
+        fstype: scheme.to_string(),
+        prefix: parts.as_path().as_os_str().as_bytes().to_vec(),
+        mount_point: root,
+        scan_root: path.to_path_buf(),
+        // ponytail: MTP/AFC serve one request at a time; "rotational" just means one reader
+        rotational: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -243,5 +282,21 @@ mod tests {
     fn decodes_dev_t() {
         assert_eq!(majmin(0x10301), "259:1"); // NVMe: major 259 needs 12 bits
         assert_eq!(majmin((8 << 8) | 17), "8:17");
+    }
+
+    #[test]
+    fn phones_over_gvfs() {
+        let ms = parse_mountinfo("31 1 0:74 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n");
+        let p = Path::new("/run/user/1000/gvfs/mtp:host=Fairphone_FP3_0123456789AB/Internal shared storage/DCIM/Camera");
+        let v = gvfs(&ms[0], p, None).unwrap();
+        assert_eq!(v.uuid, "mtp:Fairphone_FP3_0123456789AB/Internal shared storage");
+        assert_eq!(v.device_serial, "Fairphone_FP3_0123456789AB");
+        assert_eq!(v.label, "Fairphone FP3 Internal shared storage");
+        assert_eq!(v.prefix, b"DCIM/Camera");
+        assert!(v.is_phone() && v.coarse_mtime() && !v.stable_inodes());
+        let v = gvfs(&ms[0], Path::new("/run/user/1000/gvfs/afc:host=00008030-ABC/DCIM"), None).unwrap();
+        assert_eq!((v.uuid.as_str(), v.label.as_str(), v.prefix.as_slice()), ("afc:00008030-ABC/", "iPhone", &b"DCIM"[..]));
+        assert!(gvfs(&ms[0], Path::new("/run/user/1000/gvfs/mtp:host=X"), None).is_err());
+        assert!(gvfs(&ms[0], Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=x"), None).is_err());
     }
 }
