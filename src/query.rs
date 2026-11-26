@@ -1,0 +1,307 @@
+//! Offline queries: everything here reads the ledger only, never the volumes.
+
+use anyhow::{Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::BTreeMap;
+use std::io::Write;
+
+pub fn human(bytes: u64) -> String {
+    let mut v = bytes as f64;
+    for unit in ["B", "KiB", "MiB", "GiB"] {
+        if v < 1024.0 {
+            return format!("{v:.1} {unit}");
+        }
+        v /= 1024.0;
+    }
+    format!("{v:.1} TiB")
+}
+
+fn lossy(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+/// A volume named by label (case-insensitive) or UUID (or a unique UUID prefix of 4+ chars).
+pub fn resolve_volume(db: &Connection, name: &str) -> Result<Option<(i64, String)>> {
+    let mut st = db.prepare(
+        "SELECT id, label, uuid FROM volume
+         WHERE label = ?1 COLLATE NOCASE OR uuid = ?1 OR (length(?1) >= 4 AND substr(uuid, 1, length(?1)) = ?1)
+         ORDER BY (uuid = ?1) DESC, (label = ?1 COLLATE NOCASE) DESC",
+    )?;
+    let rows: Vec<(i64, String, String)> =
+        st.query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [(id, label, _)] => Ok(Some((*id, label.clone()))),
+        // An exact UUID always wins over label/prefix matches.
+        [(id, label, uuid), ..] if uuid == name => Ok(Some((*id, label.clone()))),
+        many => bail!(
+            "\"{name}\" matches several volumes; use a UUID:\n{}",
+            many.iter().map(|(_, l, u)| format!("  {u}  {l}")).collect::<Vec<_>>().join("\n")
+        ),
+    }
+}
+
+/// `Label`, `Label:/dir`, or `uuid:dir`. Labels and stacked-fs UUIDs may contain ':',
+/// so try the longest left side first (a short one could be a mere UUID prefix).
+pub fn resolve_location(db: &Connection, spec: &str) -> Result<(i64, String, Vec<u8>)> {
+    let splits = spec.rmatch_indices(':').map(|(i, _)| (&spec[..i], &spec[i + 1..]));
+    for (vol, path) in std::iter::once((spec, "")).chain(splits) {
+        if let Some((id, label)) = resolve_volume(db, vol)? {
+            let path = path.trim_matches('/').as_bytes().to_vec();
+            return Ok((id, label, path));
+        }
+    }
+    bail!("no volume called \"{spec}\" (see `plimsoll volumes`)")
+}
+
+pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
+    let mut st = db.prepare(
+        "SELECT v.label, v.fstype, d.serial, v.uuid, v.last_mount,
+           (SELECT count(*) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
+           (SELECT coalesce(sum(size), 0) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
+           (SELECT datetime(max(finished), 'unixepoch', 'localtime') FROM scan s WHERE s.volume_id = v.id)
+         FROM volume v JOIN device d ON d.id = v.device_id ORDER BY d.serial, v.label",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok([
+            r.get::<_, String>(0)?,
+            r.get(1)?,
+            r.get::<_, i64>(5)?.to_string(),
+            human(r.get::<_, i64>(6)? as u64),
+            r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "never".into()),
+            r.get(3)?,
+            r.get(2)?,
+            r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+        ])
+    })?;
+    let rows: Vec<[String; 8]> = rows.collect::<Result<_, _>>()?;
+    let head = ["LABEL", "FS", "FILES", "SIZE", "LAST SCAN", "UUID", "DEVICE", "LAST MOUNT"].map(String::from);
+    table(w, std::iter::once(&head).chain(&rows), &[2, 3])
+}
+
+/// Print aligned columns; `right` lists right-aligned column indexes.
+fn table<'a, const N: usize>(
+    w: &mut dyn Write,
+    rows: impl Iterator<Item = &'a [String; N]> + Clone,
+    right: &[usize],
+) -> Result<()> {
+    let mut width = [0; N];
+    for r in rows.clone() {
+        for (i, c) in r.iter().enumerate() {
+            width[i] = width[i].max(c.chars().count());
+        }
+    }
+    for r in rows {
+        let cells: Vec<String> = r
+            .iter()
+            .enumerate()
+            .map(|(i, c)| if right.contains(&i) { format!("{c:>0$}", width[i]) } else { format!("{c:<0$}", width[i]) })
+            .collect();
+        writeln!(w, "{}", cells.join("  ").trim_end())?;
+    }
+    Ok(())
+}
+
+/// Glob on the file name, or on the whole path if the pattern contains '/'.
+pub fn find(db: &Connection, pattern: &str, volume: Option<i64>, w: &mut dyn Write) -> Result<u64> {
+    let on_path = pattern.contains('/');
+    let glob = globset::GlobBuilder::new(pattern.trim_start_matches('/'))
+        .case_insensitive(true)
+        .literal_separator(on_path)
+        .build()?
+        .compile_matcher();
+    // ponytail: full table scan, ~1 s per few million rows; add an FTS5 trigram index if that hurts
+    let mut st = db.prepare(
+        "SELECT v.label, f.path, f.size, datetime(f.mtime_ns / 1000000000, 'unixepoch', 'localtime')
+         FROM file f JOIN volume v ON v.id = f.volume_id
+         WHERE f.state != 'gone' AND (?1 IS NULL OR f.volume_id = ?1)
+         ORDER BY v.label, f.path",
+    )?;
+    let mut rows = st.query(params![volume])?;
+    let mut n = 0;
+    while let Some(r) = rows.next()? {
+        let path = lossy(&r.get::<_, Vec<u8>>(1)?);
+        let subject = if on_path { path.as_str() } else { path.rsplit('/').next().unwrap_or(&path) };
+        if glob.is_match(subject) {
+            n += 1;
+            let label: String = r.get(0)?;
+            writeln!(w, "{label}:/{path}  {}  {}", human(r.get::<_, i64>(2)? as u64), r.get::<_, String>(3)?)?;
+        }
+    }
+    Ok(n)
+}
+
+pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()> {
+    // The file itself?
+    let file: Option<(i64, String)> = db
+        .query_row(
+            "SELECT size, datetime(mtime_ns / 1000000000, 'unixepoch', 'localtime') FROM file
+             WHERE volume_id = ?1 AND path = ?2 AND state != 'gone'",
+            params![vol, dir],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((size, mtime)) = file {
+        writeln!(w, "{}  {}  {mtime}", lossy(dir.rsplit(|&c| c == b'/').next().unwrap_or(dir)), human(size as u64))?;
+        return Ok(());
+    }
+
+    // Children: a blob range [dir/, dir0) uses the (volume_id, path) index. '0' is '/' + 1.
+    let (lo, hi) = if dir.is_empty() {
+        (Vec::new(), vec![0xff; 1])
+    } else {
+        ([dir, b"/"].concat(), [dir, b"0"].concat())
+    };
+    let mut st = db.prepare(
+        "SELECT path, size, datetime(mtime_ns / 1000000000, 'unixepoch', 'localtime') FROM file
+         WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'",
+    )?;
+    let mut rows = st.query(params![vol, lo, hi])?;
+    let mut dirs: BTreeMap<Vec<u8>, (u64, u64)> = BTreeMap::new();
+    let mut files: BTreeMap<Vec<u8>, (u64, String)> = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let path: Vec<u8> = r.get(0)?;
+        let size = r.get::<_, i64>(1)? as u64;
+        let rest = &path[lo.len()..];
+        match rest.iter().position(|&c| c == b'/') {
+            Some(i) => {
+                let d = dirs.entry(rest[..i].to_vec()).or_default();
+                d.0 += 1;
+                d.1 += size;
+            }
+            None => {
+                files.insert(rest.to_vec(), (size, r.get(2)?));
+            }
+        }
+    }
+    if dirs.is_empty() && files.is_empty() {
+        bail!("nothing catalogued at that path");
+    }
+    let mut out: Vec<[String; 4]> = Vec::new();
+    for (name, (count, size)) in dirs {
+        let noun = if count == 1 { "file" } else { "files" };
+        out.push([format!("{}/", lossy(&name)), human(size), format!("{count} {noun}"), String::new()]);
+    }
+    for (name, (size, mtime)) in files {
+        out.push([lossy(&name), human(size), String::new(), mtime]);
+    }
+    table(w, out.iter(), &[1])
+}
+
+fn csv(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+/// CSV of every catalogued file (gone ones too, with their state).
+pub fn export(db: &Connection, volume: Option<i64>, w: &mut dyn Write) -> Result<()> {
+    writeln!(w, "volume_uuid,volume_label,path,size,mtime_ns,blake3,state")?;
+    let mut st = db.prepare(
+        "SELECT v.uuid, v.label, f.path, f.size, f.mtime_ns, lower(hex(f.hash)), f.state
+         FROM file f JOIN volume v ON v.id = f.volume_id
+         WHERE ?1 IS NULL OR f.volume_id = ?1 ORDER BY v.uuid, f.path",
+    )?;
+    let mut rows = st.query(params![volume])?;
+    while let Some(r) = rows.next()? {
+        let f = [
+            r.get::<_, String>(0)?,
+            r.get(1)?,
+            lossy(&r.get::<_, Vec<u8>>(2)?),
+            r.get::<_, i64>(3)?.to_string(),
+            r.get::<_, i64>(4)?.to_string(),
+            r.get(5)?,
+            r.get(6)?,
+        ];
+        writeln!(w, "{}", f.iter().map(|s| csv(s)).collect::<Vec<_>>().join(","))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ledger() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::store::SCHEMA).unwrap();
+        db.execute_batch(
+            "INSERT INTO device(id, serial) VALUES (1, 'disk-a'), (2, 'disk-b');
+             INSERT INTO volume(id, uuid, device_id, label, fstype) VALUES
+               (1, 'aaaa-1111', 1, 'Archive', 'ext4'), (2, 'bbbb-2222', 2, 'Backup', 'exfat'),
+               (3, 'cccc-3333', 2, 'Backup', 'exfat'), (4, 'dddd:x/y', 1, 'enc', 'ecryptfs');
+             INSERT INTO scan(id, volume_id, prefix, started, finished) VALUES (1, 1, x'', 0, 0);",
+        )
+        .unwrap();
+        for (path, size, state) in [
+            ("Photos/2014/IMG_1.CR2", 100, "ok"),
+            ("Photos/2014/img_2.cr2", 200, "ok"),
+            ("Photos/2015/IMG_3.CR2", 300, "ok"),
+            ("Photos/old.CR2", 5, "gone"),
+            ("Docs/a, \"b\".txt", 7, "ok"),
+            ("top.txt", 1, "ok"),
+        ] {
+            db.execute(
+                "INSERT INTO file(volume_id, path, size, mtime_ns, hash, seen_at, state) VALUES (1, ?1, ?2, 0, x'00ff', 1, ?3)",
+                params![path.as_bytes(), size, state],
+            )
+            .unwrap();
+        }
+        db
+    }
+
+    fn out(f: impl FnOnce(&mut Vec<u8>) -> Result<()>) -> String {
+        let mut v = Vec::new();
+        f(&mut v).unwrap();
+        String::from_utf8(v).unwrap()
+    }
+
+    #[test]
+    fn resolves_volumes_and_locations() {
+        let db = ledger();
+        assert_eq!(resolve_volume(&db, "archive").unwrap().unwrap().0, 1);
+        assert_eq!(resolve_volume(&db, "bbbb").unwrap().unwrap().0, 2);
+        assert!(resolve_volume(&db, "Backup").is_err(), "two volumes share the label");
+        assert!(resolve_volume(&db, "zzz").unwrap().is_none());
+        assert_eq!(resolve_location(&db, "Archive:/Photos/2014/").unwrap().2, b"Photos/2014");
+        assert_eq!(resolve_location(&db, "Archive").unwrap().2, b"");
+        // UUIDs with ':' still work.
+        assert_eq!(resolve_location(&db, "dddd:x/y:/Docs").unwrap(), (4, "enc".into(), b"Docs".to_vec()));
+    }
+
+    #[test]
+    fn find_globs_names_or_paths_case_insensitively() {
+        let db = ledger();
+        let s = out(|w| find(&db, "img_*.cr2", None, w).map(|_| ()));
+        assert_eq!(s.lines().count(), 3, "{s}");
+        assert!(!s.contains("old.CR2"), "gone files are hidden");
+        assert_eq!(find(&db, "Photos/2014/*", None, &mut Vec::new()).unwrap(), 2);
+        assert_eq!(find(&db, "Photos/*", None, &mut Vec::new()).unwrap(), 0, "* doesn't cross '/' in path mode");
+        assert_eq!(find(&db, "*.txt", Some(2), &mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn ls_aggregates_directories() {
+        let db = ledger();
+        let s = out(|w| ls(&db, 1, b"", w));
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[0].starts_with("Docs/") && lines[0].contains("1 file ") || lines[0].ends_with("1 file"), "{s}");
+        assert!(lines[1].starts_with("Photos/") && lines[1].contains("3 files") && lines[1].contains("600.0 B"), "{s}");
+        assert!(lines[2].starts_with("top.txt"));
+        // "Photos" must not pick up a sibling like "Photos2"; and a file path lists itself.
+        assert_eq!(out(|w| ls(&db, 1, b"Photos/2014", w)).lines().count(), 2);
+        assert!(out(|w| ls(&db, 1, b"top.txt", w)).starts_with("top.txt"));
+        assert!(ls(&db, 1, b"nope", &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn export_quotes_csv() {
+        let db = ledger();
+        let s = out(|w| export(&db, None, w));
+        assert_eq!(s.lines().count(), 7);
+        assert!(s.contains("aaaa-1111,Archive,\"Docs/a, \"\"b\"\".txt\",7,0,00ff,ok"), "{s}");
+        assert!(s.contains("Photos/old.CR2,5,0,00ff,gone"));
+    }
+}

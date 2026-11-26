@@ -1,8 +1,10 @@
+mod query;
 mod scan;
 mod store;
 mod volume;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
+use query::human;
 use clap::{Parser, Subcommand};
 use std::io::Write;
 use std::path::PathBuf;
@@ -33,23 +35,60 @@ enum Cmd {
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
     },
-}
-
-fn human(bytes: u64) -> String {
-    let mut v = bytes as f64;
-    for unit in ["B", "KiB", "MiB", "GiB"] {
-        if v < 1024.0 {
-            return format!("{v:.1} {unit}");
-        }
-        v /= 1024.0;
-    }
-    format!("{v:.1} TiB")
+    /// List catalogued volumes
+    Volumes,
+    /// Find files by name glob (or path glob if it contains '/'); works with drives unplugged
+    Find {
+        pattern: String,
+        /// Only this volume (label or UUID)
+        #[arg(long, short)]
+        volume: Option<String>,
+    },
+    /// List a catalogued directory: VOLUME or VOLUME:/path
+    Ls { location: String },
+    /// Write every catalogued file as CSV to stdout
+    Export {
+        /// Only this volume (label or UUID)
+        volume: Option<String>,
+    },
 }
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let db_path = cli.db.unwrap_or_else(store::default_path);
+    // Queries must not create an empty ledger as a side effect.
+    let ledger = || -> Result<rusqlite::Connection> {
+        anyhow::ensure!(db_path.exists(), "no ledger at {} yet; run `plimsoll scan PATH` first", db_path.display());
+        store::open(&db_path)
+    };
+    let vol_id = |db: &rusqlite::Connection, name: Option<String>| -> Result<Option<i64>> {
+        name.map(|n| {
+            query::resolve_volume(db, &n)?
+                .map(|(id, _)| id)
+                .with_context(|| format!("no volume called \"{n}\" (see `plimsoll volumes`)"))
+        })
+        .transpose()
+    };
+    let mut out = std::io::stdout().lock();
     match cli.cmd {
+        Cmd::Volumes => query::volumes(&ledger()?, &mut out)?,
+        Cmd::Find { pattern, volume } => {
+            let db = ledger()?;
+            let v = vol_id(&db, volume)?;
+            if query::find(&db, &pattern, v, &mut out)? == 0 {
+                std::process::exit(1);
+            }
+        }
+        Cmd::Ls { location } => {
+            let db = ledger()?;
+            let (id, _, dir) = query::resolve_location(&db, &location)?;
+            query::ls(&db, id, &dir, &mut out)?;
+        }
+        Cmd::Export { volume } => {
+            let db = ledger()?;
+            let v = vol_id(&db, volume)?;
+            query::export(&db, v, &mut out)?;
+        }
         Cmd::Scan { path, label, excludes, jobs } => {
             let explicit = label.is_some();
             let vol = volume::identify(&path, label)?;

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const SCHEMA_VERSION: i64 = 1;
 
-const SCHEMA: &str = "
+pub const SCHEMA: &str = "
 CREATE TABLE device (
   id INTEGER PRIMARY KEY,
   serial TEXT NOT NULL UNIQUE,
