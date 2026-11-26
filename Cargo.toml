@@ -1,0 +1,11 @@
+[package]
+name = "plimsoll"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.7"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+ignore = "0.4.35"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
