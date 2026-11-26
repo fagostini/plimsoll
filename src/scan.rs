@@ -23,6 +23,7 @@ pub const DEFAULT_EXCLUDES: &[&str] = &[
     "System Volume Information",
     "lost+found",
     MARKER,
+    ".plimsoll-ledger.db*", // NAS agent's ledger, kept in the share it catalogues
 ];
 
 /// Files looked up per transaction during the walk.
@@ -241,7 +242,8 @@ fn process(
                     .optional()?;
                 let same = row.as_ref().is_some_and(|&(_, size, mt, ino, hashed)| {
                     let mt_same = if coarse { (mt - e.mtime_ns).abs() < 2_000_000_000 } else { mt == e.mtime_ns };
-                    hashed && size == e.size && mt_same && ino == e.inode
+                    // No inode now (network mount of a share the NAS agent catalogued): don't compare.
+                    hashed && size == e.size && mt_same && (e.inode.is_none() || ino == e.inode)
                 });
                 match row {
                     Some((id, ..)) if same => {

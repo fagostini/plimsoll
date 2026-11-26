@@ -45,7 +45,7 @@ impl Volume {
     }
 
     pub fn coarse_mtime(&self) -> bool {
-        matches!(self.fstype.as_str(), "vfat" | "msdos" | "cifs" | "smb3" | "mtp" | "afc") || self.fstype.starts_with("fuse")
+        matches!(self.fstype.as_str(), "vfat" | "msdos" | "cifs" | "smb3" | "mtp" | "afc") || self.fstype.starts_with("fuse") || self.fstype.starts_with("gvfs:")
     }
 }
 
@@ -144,10 +144,37 @@ fn marker_uuid(mount: &Mount) -> Result<(String, bool)> {
     }
 }
 
+/// Make `dir` the root of a volume of its own (for NAS shares): the agent on the NAS
+/// and a network mount on the desktop then agree on its identity and paths.
+pub fn make_root(dir: &Path) -> Result<()> {
+    let marker = dir.join(MARKER);
+    if !marker.exists() {
+        let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+        fs::write(&marker, id).with_context(|| format!("cannot write {}", marker.display()))?;
+        eprintln!("note: wrote {}", marker.display());
+    }
+    Ok(())
+}
+
 pub fn identify(path: &Path, label: Option<String>) -> Result<Volume> {
     let path = fs::canonicalize(path).with_context(|| format!("cannot open {}", path.display()))?;
     let mounts = parse_mountinfo(&fs::read_to_string("/proc/self/mountinfo")?);
     let m = find_mount(&mounts, &path).context("path is not on any mounted filesystem")?;
+    // A marker below the mount point (a NAS share made with --volume-root) is a volume of its own.
+    let root = path.ancestors().take_while(|a| *a != m.mount_point).find(|a| a.join(MARKER).is_file()).map(Path::to_path_buf);
+    let mut v = identify_mount(m, &path, label.clone())?;
+    if let Some(root) = root {
+        let id = fs::read_to_string(root.join(MARKER))?;
+        v.uuid = id.lines().next().map(str::trim).filter(|s| !s.is_empty()).context("empty volume marker")?.to_string();
+        v.prefix = path.strip_prefix(&root)?.as_os_str().as_bytes().to_vec();
+        v.label = label.or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(v.label);
+        v.mount_point = root;
+    }
+    Ok(v)
+}
+
+fn identify_mount(m: &Mount, path: &Path, label: Option<String>) -> Result<Volume> {
+    let path = path.to_path_buf();
     match m.fstype.as_str() {
         "fuse.gvfsd-fuse" => return gvfs(m, &path, label),
         "fuse.ifuse" => anyhow::bail!("ifuse mounts carry no device id; open the iPhone in the file manager instead (gvfs, afc://)"),
@@ -232,14 +259,29 @@ fn gvfs(m: &Mount, path: &Path, label: Option<String>) -> Result<Volume> {
     let mut parts = path.strip_prefix(&m.mount_point)?.components();
     let name = |c: Option<std::path::Component>| c.map(|c| c.as_os_str().to_string_lossy().into_owned());
     let share = name(parts.next()).context("scan a phone's folder, not the gvfs root")?;
-    let (scheme, host) = share.split_once(":host=").with_context(|| format!("not a phone: {share}"))?;
+    let (scheme, params) = share.split_once(':').with_context(|| format!("unexpected gvfs mount: {share}"))?;
+    let host = params.strip_prefix("host=").unwrap_or(params);
     let (storage, model) = match scheme {
         "mtp" => {
             let st = name(parts.next()).context("pick a storage on the phone, e.g. \"Internal shared storage\"")?;
             (Some(st), host.rsplit_once('_').map_or(host, |(m, _)| m).replace('_', " "))
         }
         "afc" => (None, "iPhone".to_string()),
-        _ => anyhow::bail!("only phones (mtp, afc) are supported over gvfs, not {scheme}"),
+        // SMB/SFTP/NFS shares opened in the file manager: keyed by share, one device per share
+        // (unless the share carries a marker from the NAS agent, see identify()).
+        _ => {
+            let rest = parts.as_path().as_os_str().as_bytes().to_vec();
+            return Ok(Volume {
+                uuid: format!("gvfs:{share}"),
+                device_serial: format!("net:{share}"),
+                label: label.unwrap_or_else(|| share.clone()),
+                fstype: format!("gvfs:{scheme}"),
+                prefix: rest,
+                mount_point: m.mount_point.join(&share),
+                scan_root: path.to_path_buf(),
+                rotational: true,
+            });
+        }
     };
     let root = m.mount_point.join(&share).join(storage.as_deref().unwrap_or(""));
     Ok(Volume {
@@ -301,6 +343,7 @@ mod tests {
         let v = gvfs(&ms[0], Path::new("/run/user/1000/gvfs/afc:host=00008030-ABC/DCIM"), None).unwrap();
         assert_eq!((v.uuid.as_str(), v.label.as_str(), v.prefix.as_slice()), ("afc:00008030-ABC/", "iPhone", &b"DCIM"[..]));
         assert!(gvfs(&ms[0], Path::new("/run/user/1000/gvfs/mtp:host=X"), None).is_err());
-        assert!(gvfs(&ms[0], Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=x"), None).is_err());
+        let v = gvfs(&ms[0], Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=photos/2024"), None).unwrap();
+        assert_eq!((v.uuid.as_str(), v.device_serial.as_str(), v.prefix.as_slice()), ("gvfs:smb-share:server=nas,share=photos", "net:smb-share:server=nas,share=photos", &b"2024"[..]));
     }
 }

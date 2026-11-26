@@ -96,6 +96,11 @@ pub fn upsert_volume(db: &Connection, v: &Volume, label_explicit: bool) -> Resul
 
     let existing: Option<i64> =
         db.query_row("SELECT device_id FROM volume WHERE uuid=?1", [&v.uuid], |r| r.get(0)).optional()?;
+    // Over a network mount we can't see the disk; the NAS agent's import knows it. Keep that.
+    let dev = match existing {
+        Some(old) if v.device_serial.starts_with("net:") => old,
+        _ => dev,
+    };
     if let Some(old) = existing.filter(|&d| d != dev) {
         // Cloned drive, or an exFAT serial collision. Don't silently merge two disks.
         bail!(
@@ -128,6 +133,80 @@ pub fn match_cloud(db: &Connection) -> Result<usize> {
     )?)
 }
 
+/// Merge another ledger (the NAS agent's) into this one. Per volume, the side with the
+/// newer finished scan wins: its files and scan history replace ours.
+/// Returns (label, files, imported) per volume in the bundle.
+#[allow(clippy::type_complexity)] // one row of the bundle's volume list
+pub fn import(db: &mut Connection, bundle: &Path) -> Result<Vec<(String, i64, bool)>> {
+    anyhow::ensure!(bundle.is_file(), "no ledger at {}", bundle.display());
+    // immutable: works on a read-only share and never touches the agent's WAL files.
+    let p = bundle.canonicalize()?.display().to_string().replace('%', "%25").replace('?', "%3F").replace('#', "%23");
+    let uri = format!("file:{p}?immutable=1");
+    db.execute("ATTACH DATABASE ?1 AS b", [&uri])?;
+    let r = (|| {
+        let v: i64 = db.query_row("PRAGMA b.user_version", [], |r| r.get(0))?;
+        anyhow::ensure!(v == SCHEMA_VERSION, "{} has schema v{v}; this plimsoll understands v{SCHEMA_VERSION}", bundle.display());
+        let tx = db.transaction()?;
+        let vols: Vec<(i64, String, String, String, String, Option<String>, String, Option<String>, Option<i64>)> = tx
+            .prepare(
+                "SELECT v.id, v.uuid, v.label, v.fstype, d.serial, d.location, v.kind, v.last_mount,
+                        (SELECT max(finished) FROM b.scan s WHERE s.volume_id = v.id)
+                 FROM b.volume v JOIN b.device d ON d.id = v.device_id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (bid, uuid, label, fstype, serial, loc, kind, mount, b_last) in vols {
+            let ours: Option<(i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT id, (SELECT max(finished) FROM scan s WHERE s.volume_id = v.id) FROM volume v WHERE uuid = ?1",
+                    [&uuid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let files: i64 = tx.query_row("SELECT count(*) FROM b.file WHERE volume_id = ?1 AND state != 'gone'", [bid], |r| r.get(0))?;
+            if b_last.is_none() || ours.is_some_and(|(_, last)| last >= b_last) {
+                out.push((label, files, false));
+                continue;
+            }
+            tx.execute("INSERT INTO device(serial, location) VALUES (?1, ?2) ON CONFLICT(serial) DO NOTHING", params![serial, loc])?;
+            let dev: i64 = tx.query_row("SELECT id FROM device WHERE serial = ?1", [&serial], |r| r.get(0))?;
+            let vid = match ours {
+                Some((id, _)) => {
+                    tx.execute("UPDATE volume SET device_id = ?2, fstype = ?3 WHERE id = ?1", params![id, dev, fstype])?;
+                    tx.execute("DELETE FROM file WHERE volume_id = ?1", [id])?;
+                    id
+                }
+                None => {
+                    tx.execute(
+                        "INSERT INTO volume(uuid, device_id, label, fstype, kind, last_mount) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![uuid, dev, label, fstype, kind, mount],
+                    )?;
+                    tx.last_insert_rowid()
+                }
+            };
+            let off: i64 = tx.query_row("SELECT coalesce(max(id), 0) FROM scan", [], |r| r.get(0))?;
+            tx.execute(
+                "INSERT INTO scan(id, volume_id, prefix, started, finished, files, hashed, bytes_hashed, errors)
+                 SELECT id + ?1, ?2, prefix, started, finished, files, hashed, bytes_hashed, errors FROM b.scan WHERE volume_id = ?3",
+                params![off, vid, bid],
+            )?;
+            tx.execute(
+                "INSERT INTO file(volume_id, path, size, mtime_ns, inode, hash, hashed_at, verified_at, seen_at, state, sha1)
+                 SELECT ?2, path, size, mtime_ns, inode, hash, hashed_at, verified_at, seen_at + ?1, state, sha1
+                 FROM b.file WHERE volume_id = ?3",
+                params![off, vid, bid],
+            )?;
+            out.push((label, files, true));
+        }
+        match_cloud(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    })();
+    db.execute("DETACH DATABASE b", [])?;
+    r
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -151,5 +230,48 @@ mod tests {
             .prepare("SELECT hash FROM file WHERE volume_id = 2 ORDER BY path").unwrap()
             .query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
         assert_eq!(h, [Some(vec![0xaa]), None, None]);
+    }
+
+    #[test]
+    fn import_takes_the_newer_side_per_volume() {
+        let dir = std::env::temp_dir().join(format!("plimsoll-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fill = |path: &std::path::Path, finished: i64, file: &str| {
+            let db = super::open(path).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO device(id, serial) VALUES (1, 'nas-disk');
+                 INSERT INTO volume(id, uuid, device_id, label, fstype) VALUES (1, 'share-uuid', 1, 'NAS', 'ext4');
+                 INSERT INTO scan(id, volume_id, prefix, started, finished) VALUES (1, 1, x'', 0, {finished});
+                 INSERT INTO file(volume_id, path, size, mtime_ns, hash, sha1, seen_at) VALUES (1, '{file}', 5, 0, x'01', x'02', 1);"
+            ))
+            .unwrap();
+        };
+        let bundle = dir.join("nas.db");
+        fill(&bundle, 200, "new.jpg");
+        let mut db = super::open(&dir.join("main.db")).unwrap();
+        // Desktop saw the share over the network earlier, with an older scan and a net: device.
+        db.execute_batch(
+            "INSERT INTO device(id, serial) VALUES (7, 'net://nas/photos');
+             INSERT INTO volume(id, uuid, device_id, label, fstype) VALUES (3, 'share-uuid', 7, 'Photos', 'cifs');
+             INSERT INTO scan(id, volume_id, prefix, started, finished) VALUES (5, 3, x'', 0, 100);
+             INSERT INTO file(volume_id, path, size, mtime_ns, seen_at) VALUES (3, 'old.jpg', 5, 0, 5);",
+        )
+        .unwrap();
+
+        assert_eq!(super::import(&mut db, &bundle).unwrap(), [("NAS".to_string(), 1, true)]);
+        let (path, seen, serial, label): (String, i64, String, String) = db
+            .query_row(
+                "SELECT CAST(f.path AS TEXT), f.seen_at, d.serial, v.label FROM file f JOIN volume v ON v.id = f.volume_id
+                 JOIN device d ON d.id = v.device_id",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        // Bundle's files replace ours, its scan ids are remapped, the real disk wins, our label stays.
+        assert_eq!((path.as_str(), seen, serial.as_str(), label.as_str()), ("new.jpg", 6, "nas-disk", "Photos"));
+        // Importing again changes nothing: our copy of that scan is as new.
+        assert!(!super::import(&mut db, &bundle).unwrap()[0].2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

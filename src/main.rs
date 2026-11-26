@@ -36,7 +36,14 @@ enum Cmd {
         /// Hashing threads [default: 1 on spinning disks, else CPU count]
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
+        /// Make PATH a volume of its own (writes .plimsoll-volume there). For NAS shares:
+        /// the NAS agent and the desktop's network mount then see the same volume
+        #[arg(long)]
+        volume_root: bool,
     },
+    /// Merge another ledger, e.g. the NAS agent's (SHARE/.plimsoll-ledger.db over the network mount).
+    /// Per volume, the newer scan wins
+    Import { ledger: PathBuf },
     /// Re-read files on a mounted volume to catch silent corruption (oldest-verified first).
     /// Exit 1 if anything is corrupt.
     Verify {
@@ -228,7 +235,17 @@ fn main() -> Result<()> {
             let (files, gone, unmatched) = cloud::scan(&mut db, &vol, vol_id)?;
             eprintln!("done: {files} files, {gone} gone, {unmatched} not matched to any scanned local file");
         }
-        Cmd::Scan { path, label, excludes, jobs } => {
+        Cmd::Import { ledger: bundle } => {
+            let mut db = store::open(&db_path)?;
+            for (label, files, done) in store::import(&mut db, &bundle)? {
+                let what = if done { "imported" } else { "skipped (this ledger's scan is as new or newer)" };
+                writeln!(out, "{label}: {files} files {what}")?;
+            }
+        }
+        Cmd::Scan { path, label, excludes, jobs, volume_root } => {
+            if volume_root {
+                volume::make_root(&path)?;
+            }
             let explicit = label.is_some();
             let vol = volume::identify(&path, label)?;
             let mut db = store::open(&db_path)?;
