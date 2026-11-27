@@ -107,7 +107,11 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
     ))?;
     let mut rows = st.query(params![vol_id, o.whole_disk, device])?;
     while let Some(r) = rows.next()? {
-        p.unhashed.push(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&r.get::<_, Vec<u8>>(1)?)));
+        let path: Vec<u8> = r.get(1)?;
+        // Files the policy doesn't ask to keep (copies = 0) may go unhashed.
+        if policy.require(&path).copies > 0 {
+            p.unhashed.push(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&path)));
+        }
     }
 
     // 3. Every piece of content on the targets, with all of its ok copies anywhere.
@@ -357,5 +361,7 @@ mod tests {
             .unwrap();
         let (safe, s) = run(&db, 1, false, "");
         assert!(!safe && s.contains("A1:/new"), "{s}");
+        // Unless the policy doesn't ask to keep it.
+        assert!(run(&db, 1, false, "[[rule]]\nglob = \"new\"\ncopies = 0").0);
     }
 }

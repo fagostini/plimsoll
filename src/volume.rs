@@ -124,6 +124,9 @@ fn rotational(majmin: &str) -> bool {
         .is_some_and(|s| s.trim() == "1")
 }
 
+/// Set by the watcher: identify without writing a marker (it asks before touching a drive).
+pub static NO_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// UUID from the marker file at the volume root, creating it if possible.
 /// Read-only shares fall back to a key derived from the mount source.
 fn marker_uuid(mount: &Mount) -> Result<(String, bool)> {
@@ -132,6 +135,10 @@ fn marker_uuid(mount: &Mount) -> Result<(String, bool)> {
         if let Some(id) = s.lines().next().filter(|l| !l.trim().is_empty()) {
             return Ok((id.trim().to_string(), false));
         }
+    }
+    if NO_WRITE.load(std::sync::atomic::Ordering::Relaxed) {
+        // No marker yet → not catalogued (unless it was a read-only share, keyed like this).
+        return Ok((format!("src:{}", mount.source), false));
     }
     let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?.trim().to_string();
     match fs::OpenOptions::new().write(true).create_new(true).open(&path) {

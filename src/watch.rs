@@ -95,6 +95,7 @@ pub fn watch(db_path: &Path, policy_path: &Path, o: &Opts) -> Result<()> {
 }
 
 fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &str) -> Result<()> {
+    volume::NO_WRITE.store(true, std::sync::atomic::Ordering::Relaxed);
     let vol: Volume = volume::identify(path, None)?;
     let db = crate::store::open(db_path)?;
     let known: Option<(i64, String, String)> = db
