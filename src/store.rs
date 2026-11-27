@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 pub const SCHEMA: &str = "
 CREATE TABLE device (
@@ -19,7 +19,8 @@ CREATE TABLE volume (
   label TEXT NOT NULL,
   fstype TEXT NOT NULL,
   kind TEXT NOT NULL DEFAULT 'working',
-  last_mount TEXT
+  last_mount TEXT,
+  hidden INTEGER NOT NULL DEFAULT 0  -- scan includes dot-files; set by scan --hidden/--no-hidden
 );
 CREATE TABLE scan (
   id INTEGER PRIMARY KEY,
@@ -30,7 +31,8 @@ CREATE TABLE scan (
   files INTEGER NOT NULL DEFAULT 0,
   hashed INTEGER NOT NULL DEFAULT 0,
   bytes_hashed INTEGER NOT NULL DEFAULT 0,
-  errors INTEGER NOT NULL DEFAULT 0
+  errors INTEGER NOT NULL DEFAULT 0,
+  root TEXT                       -- path given to the scan, so a rescan covers the same ground
 );
 CREATE TABLE file (
   id INTEGER PRIMARY KEY,
@@ -54,6 +56,12 @@ CREATE INDEX file_sha1 ON file(sha1);
 
 /// v1 → v2: SHA-1 next to BLAKE3, to match cloud copies by their provider hash.
 const V2: &str = "ALTER TABLE file ADD COLUMN sha1 BLOB; CREATE INDEX file_sha1 ON file(sha1);";
+/// v2 → v3: per-volume choice to catalog hidden files (default: no); scanned path per scan.
+const V3: &str = "ALTER TABLE volume ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0; ALTER TABLE scan ADD COLUMN root TEXT;";
+
+/// Where to rescan a volume: its last full scan's path, else its last scan's, else its mount point.
+pub const RESCAN_ROOT: &str = "coalesce((SELECT root FROM scan s WHERE s.volume_id = v.id AND s.root IS NOT NULL
+                                          ORDER BY length(s.prefix) = 0 DESC, s.id DESC LIMIT 1), v.last_mount, '')";
 
 /// An XDG base dir. Inside Flatpak, the host's (Flatpak points XDG_* at ~/.var/app/…),
 /// so the app and the CLI share one ledger and one policy.
@@ -80,9 +88,13 @@ pub fn open(path: &Path) -> Result<Connection> {
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     match v {
         0 => db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"))?,
-        1 => {
-            db.execute_batch(&format!("BEGIN; {V2} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"))?;
-            eprintln!("note: ledger upgraded; the next scan of each volume re-reads files once to add SHA-1");
+        1..SCHEMA_VERSION => {
+            let steps = [V2, V3][v as usize - 1..].concat();
+            db.execute_batch(&format!("BEGIN; {steps} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"))?;
+            if v < 2 {
+                eprintln!("note: ledger upgraded; the next scan of each volume re-reads files once to add SHA-1");
+            }
+            eprintln!("note: hidden files are now skipped; the next scan marks them gone. Keep them with scan --hidden");
         }
         SCHEMA_VERSION => {}
         _ => bail!("ledger {} has schema v{v}; this plimsoll understands v{SCHEMA_VERSION}", path.display()),
@@ -153,7 +165,8 @@ pub fn import(db: &mut Connection, bundle: &Path) -> Result<Vec<(String, i64, bo
     db.execute("ATTACH DATABASE ?1 AS b", [&uri])?;
     let r = (|| {
         let v: i64 = db.query_row("PRAGMA b.user_version", [], |r| r.get(0))?;
-        anyhow::ensure!(v == SCHEMA_VERSION, "{} has schema v{v}; this plimsoll understands v{SCHEMA_VERSION}", bundle.display());
+        // v2 bundles differ only in volume.hidden, which import doesn't read.
+        anyhow::ensure!((2..=SCHEMA_VERSION).contains(&v), "{} has schema v{v}; this plimsoll understands v2–v{SCHEMA_VERSION}", bundle.display());
         let tx = db.transaction()?;
         let vols: Vec<(i64, String, String, String, String, Option<String>, String, Option<String>, Option<i64>)> = tx
             .prepare(

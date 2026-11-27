@@ -43,10 +43,12 @@ struct Problems {
     bytes_short: u64,
 }
 
+/// (copies, places). Disks with no location set count as a place only if no copy has one.
 fn count(rows: &[&Row]) -> (u32, u32) {
     let d: HashSet<i64> = rows.iter().map(|r| r.device).collect();
-    let l: HashSet<&str> = rows.iter().map(|r| r.location.as_str()).collect();
-    (d.len() as u32, l.len() as u32)
+    let l: HashSet<&str> = rows.iter().map(|r| r.location.as_str()).filter(|l| !l.is_empty()).collect();
+    let places = if rows.is_empty() { 0 } else { (l.len() as u32).max(1) };
+    (d.len() as u32, places)
 }
 
 /// Returns true when the volume (or disk) is safe to wipe.
@@ -65,6 +67,11 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
 
     // 1. Each retired volume needs a recent, complete, error-free scan of the whole volume.
     for (id, l) in &targets {
+        let hidden: bool = db.query_row("SELECT hidden FROM volume WHERE id = ?1", [id], |r| r.get(0))?;
+        if !hidden {
+            // Skipped files aren't in the catalog, so nothing here could show they exist elsewhere.
+            p.stale_volumes.push(format!("{l}: catalogued without hidden files; rescan it with --hidden (or tick Include hidden files)"));
+        }
         let last: Option<(i64, i64)> = db
             .query_row(
                 "SELECT finished, errors FROM scan WHERE volume_id = ?1 AND length(prefix) = 0 AND finished IS NOT NULL
@@ -231,7 +238,8 @@ mod tests {
         db.execute_batch(
             "INSERT INTO device(id, serial, location) VALUES (1, 'disk-a', 'home'), (2, 'disk-b', 'offsite'), (3, 'disk-c', 'home');
              INSERT INTO volume(id, uuid, device_id, label, fstype) VALUES
-               (1, 'u-a1', 1, 'A1', 'ext4'), (2, 'u-a2', 1, 'A2', 'ext4'), (3, 'u-b', 2, 'B', 'exfat'), (4, 'u-c', 3, 'C', 'ext4');",
+               (1, 'u-a1', 1, 'A1', 'ext4'), (2, 'u-a2', 1, 'A2', 'ext4'), (3, 'u-b', 2, 'B', 'exfat'), (4, 'u-c', 3, 'C', 'ext4');
+             UPDATE volume SET hidden = 1;",
         )
         .unwrap();
         let t = now();
@@ -308,6 +316,10 @@ mod tests {
         // Retiring the only offsite copy breaks the location rule.
         let (safe, s) = run(&db, 3, false, "default = { copies = 2, locations = 2 }");
         assert!(!safe && s.contains("1 of 2 places"), "{s}");
+        // A disk with no location set is not a second place.
+        db.execute("UPDATE device SET location = NULL WHERE id = 2", []).unwrap();
+        assert!(!run(&db, 4, false, "default = { copies = 2, locations = 2 }").0);
+        db.execute("UPDATE device SET location = 'offsite' WHERE id = 2", []).unwrap();
         // A rule on the path being wiped still counts (strictest path wins).
         let (safe, _) = run(&db, 4, false, "[[rule]]\nglob = \"Photos/**\"\ncopies = 3");
         assert!(!safe);
@@ -336,6 +348,11 @@ mod tests {
         assert!(run(&db, 1, false, "").1.contains("never fully scanned"));
 
         db.execute("UPDATE scan SET prefix = x'' WHERE volume_id = 1", []).unwrap();
+        // Catalogued without hidden files: whatever was skipped can't be shown to exist elsewhere.
+        db.execute("UPDATE volume SET hidden = 0 WHERE id = 1", []).unwrap();
+        let (safe, s) = run(&db, 1, false, "");
+        assert!(!safe && s.contains("without hidden files"), "{s}");
+        db.execute("UPDATE volume SET hidden = 1 WHERE id = 1", []).unwrap();
         db.execute("INSERT INTO file(volume_id, path, size, mtime_ns, seen_at) VALUES (1, CAST('new' AS BLOB), 5, 0, 1)", [])
             .unwrap();
         let (safe, s) = run(&db, 1, false, "");

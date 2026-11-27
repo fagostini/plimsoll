@@ -114,16 +114,17 @@ pub fn volumes(db: &Connection, w: &mut dyn Write) -> Result<()> {
     table(w, std::iter::once(&head).chain(rows.iter().map(|r| &r.1)), &[2, 3])
 }
 
-/// (volume id, [label, fs, files, size, last scan, location, uuid, device, last mount]).
+/// (volume id, [label, fs, files, size, last scan, location, uuid, device], path to rescan).
 pub fn volume_rows(db: &Connection) -> Result<Vec<(i64, [String; 8], String)>> {
-    let mut st = db.prepare(
+    let mut st = db.prepare(&format!(
         "SELECT v.label, v.fstype, d.serial, v.uuid, coalesce(d.location, '-'),
            (SELECT count(*) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT coalesce(sum(size), 0) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT datetime(max(finished), 'unixepoch', 'localtime') FROM scan s WHERE s.volume_id = v.id)
-           , v.id, coalesce(v.last_mount, '')
+           , v.id, {}
          FROM volume v JOIN device d ON d.id = v.device_id ORDER BY d.serial, v.label",
-    )?;
+        crate::store::RESCAN_ROOT
+    ))?;
     let rows = st.query_map([], |r| {
         Ok((r.get(8)?, [
             r.get::<_, String>(0)?,

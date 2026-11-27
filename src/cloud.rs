@@ -76,7 +76,10 @@ pub fn scan(db: &mut Connection, vol: &Volume, vol_id: i64) -> Result<(u64, u64,
     let items: Vec<Item> = serde_json::from_slice(&out.stdout).context("unexpected rclone output")?;
 
     let tx = db.transaction()?;
-    tx.execute("INSERT INTO scan(volume_id, prefix, started) VALUES (?1, ?2, ?3)", params![vol_id, vol.prefix, now()])?;
+    tx.execute(
+        "INSERT INTO scan(volume_id, prefix, started, root) VALUES (?1, ?2, ?3, ?4)",
+        params![vol_id, vol.prefix, now(), vol.scan_root.to_string_lossy()],
+    )?;
     let scan_id = tx.last_insert_rowid();
     let t = now();
     {

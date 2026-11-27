@@ -97,16 +97,24 @@ pub fn watch(db_path: &Path, policy_path: &Path, o: &Opts) -> Result<()> {
 fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &str) -> Result<()> {
     let vol: Volume = volume::identify(path, None)?;
     let db = crate::store::open(db_path)?;
-    let known: Option<(i64, String)> =
-        db.query_row("SELECT id, label FROM volume WHERE uuid = ?1", [&vol.uuid], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    let known: Option<(i64, String, String)> = db
+        .query_row(
+            &format!("SELECT v.id, v.label, {} FROM volume v WHERE v.uuid = ?1", crate::store::RESCAN_ROOT),
+            [&vol.uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
     drop(db);
+    // A volume catalogued as a folder (e.g. Archive/Photos) is rescanned as that folder, not the whole drive.
+    let target = known.as_ref().map(|k| PathBuf::from(&k.2)).filter(|r| r.starts_with(path) && r.is_dir());
+    let path = target.as_deref().unwrap_or(path);
     // Child processes: same code path as the CLI, and a crash there can't kill the watcher.
     let run = |args: &[&str]| -> Result<i32> {
         let st = Command::new(exe).arg("--db").arg(db_path).arg("--policy").arg(policy_path).args(args).arg(path).status()?;
         Ok(st.code().unwrap_or(-1))
     };
 
-    let Some((vol_id, label)) = known else {
+    let Some((vol_id, label, _)) = known else {
         let title = format!("New drive: {}", vol.label);
         if !ask(&title, &format!("Not in the ledger: {}", path.display()), "Catalog") || !path.exists() {
             return Ok(());

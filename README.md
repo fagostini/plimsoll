@@ -25,6 +25,7 @@ restic, Borg, rsync and Syncthing make them.
 
 ```sh
 plimsoll scan /media/me/Archive2 --label Archive2   # catalog a drive (resumable)
+plimsoll scan /media/me/Archive2 --hidden           # include dot-files (skipped by default; remembered per drive; retire needs it)
 plimsoll scan "/run/user/1000/gvfs/mtp:host=…/Internal shared storage"   # an Android phone over USB
 plimsoll scan gdrive:Photos                          # an rclone remote: lists provider hashes, never downloads
 plimsoll volumes                                     # what's catalogued

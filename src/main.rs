@@ -36,6 +36,12 @@ enum Cmd {
         /// Hashing threads [default: 1 on spinning disks, else CPU count]
         #[arg(long, short = 'j')]
         jobs: Option<usize>,
+        /// Catalog hidden (dot) files and folders too. Remembered for this volume
+        #[arg(long, overrides_with = "no_hidden")]
+        hidden: bool,
+        /// Skip hidden files again (the default); ones already catalogued are marked gone
+        #[arg(long, overrides_with = "hidden")]
+        no_hidden: bool,
         /// Make PATH a volume of its own (writes .plimsoll-volume there). For NAS shares:
         /// the NAS agent and the desktop's network mount then see the same volume
         #[arg(long)]
@@ -250,7 +256,7 @@ fn run() -> Result<()> {
                 writeln!(out, "{label}: {files} files {what}")?;
             }
         }
-        Cmd::Scan { path, label, excludes, jobs, volume_root } => {
+        Cmd::Scan { path, label, excludes, jobs, hidden, no_hidden, volume_root } => {
             if volume_root {
                 volume::make_root(&path)?;
             }
@@ -258,6 +264,10 @@ fn run() -> Result<()> {
             let vol = volume::identify(&path, label)?;
             let mut db = store::open(&db_path)?;
             let vol_id = store::upsert_volume(&db, &vol, explicit)?;
+            if hidden || no_hidden {
+                db.execute("UPDATE volume SET hidden=?2 WHERE id=?1", rusqlite::params![vol_id, hidden])?;
+            }
+            let hidden: bool = db.query_row("SELECT hidden FROM volume WHERE id=?1", [vol_id], |r| r.get(0))?;
             let jobs = default_jobs(jobs, &vol);
             eprintln!(
                 "scanning {} — volume \"{}\" ({}, {}) on {}",
@@ -267,7 +277,7 @@ fn run() -> Result<()> {
                 vol.uuid,
                 vol.device_serial
             );
-            let st = scan::scan(&mut db, &vol, vol_id, &scan::Options { excludes, jobs }, |s| {
+            let st = scan::scan(&mut db, &vol, vol_id, &scan::Options { excludes, hidden, jobs }, |s| {
                 let rate = s.bytes_hashed as f64 / s.elapsed.as_secs_f64().max(0.001);
                 eprint!("\r\x1b[K{} files, {} hashed ({}, {}/s)", s.files, s.hashed, human(s.bytes_hashed), human(rate as u64));
                 let _ = std::io::stderr().flush();

@@ -3,7 +3,9 @@
 //!
 //! A copy is a distinct *device*, so hardlinks, duplicates on one volume and
 //! partitions on one disk all count once. Files not yet hashed count as the
-//! only copy of themselves: unknown is treated as unsafe.
+//! only copy of themselves: unknown is treated as unsafe. Likewise a disk with
+//! no location set is never a place of its own: untagged copies count as one
+//! place only when there is no tagged copy at all.
 
 use crate::query::{human, lossy};
 use anyhow::{Context, Result};
@@ -131,7 +133,7 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
     let mut st = db.prepare(
         "WITH h AS (
            SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
-                  count(DISTINCT coalesce(d.location, '')) AS locs
+                  max(count(DISTINCT nullif(d.location, '')), 1) AS locs
            FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
            WHERE f.state = 'ok' AND f.hash IS NOT NULL AND f.size > 0
            GROUP BY f.hash HAVING copies < ?1 OR locs < ?2)
@@ -282,16 +284,20 @@ pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) 
     let mut locations = std::collections::HashSet::new();
     let mut req = Req { copies: 0, locations: 0 };
     for (label, path, state, dev, loc, serial, verified) in &rows {
+        // Every path the content was ever at sets the requirement, even if no good copy is left there.
+        req = req.max(policy.require(path));
         if state == "ok" {
             devices.insert(*dev);
-            locations.insert(loc.clone());
-            req = req.max(policy.require(path));
+            if !loc.is_empty() {
+                locations.insert(loc.clone());
+            }
         }
         let loc = if loc.is_empty() { "-".to_string() } else { loc.clone() };
         out.push([format!("{label}:/{}", lossy(path)), state.clone(), loc, serial.clone(), verified.clone()]);
     }
     crate::query::table(w, out.iter(), &[])?;
-    let (c, l) = (devices.len() as u32, locations.len() as u32);
+    let c = devices.len() as u32;
+    let l = if c == 0 { 0 } else { (locations.len() as u32).max(1) };
     let verdict = if c >= req.copies && l >= req.locations { "meets policy" } else { "BELOW POLICY" };
     writeln!(w, "\n{c} of {} copies, {l} of {} locations: {verdict}", req.copies, req.locations)?;
     // Same size in the cloud but a different provider hash: not a copy, but worth knowing.
@@ -359,6 +365,18 @@ mod tests {
     }
 
     #[test]
+    fn only_corrupt_copies_are_below_policy() {
+        let db = ledger();
+        db.execute("UPDATE file SET state = 'corrupt' WHERE hash = ?1", [vec![4u8; 32]]).unwrap();
+        let mut out = Vec::new();
+        let (c, ok) = copies(&db, &Policy::parse("").unwrap(), &[4; 32], &mut out).unwrap();
+        assert_eq!((c, ok), (0, false), "{}", String::from_utf8_lossy(&out));
+        // No location anywhere still makes one place.
+        let (_, ok) = copies(&db, &Policy::parse("").unwrap(), &[1; 32], &mut Vec::new()).unwrap();
+        assert!(ok);
+    }
+
+    #[test]
     fn copies_count_devices_not_paths_or_partitions() {
         let db = ledger();
         let p = Policy::parse("").unwrap();
@@ -403,6 +421,9 @@ mod tests {
         let db = ledger();
         let (_, s) = report(&db, "default = { copies = 2, locations = 2 }", all_files());
         assert!(s.contains("wedding"), "both disks are at 'home': {s}");
+        // No location set is unknown, not a second place.
+        db.execute("UPDATE device SET location = NULL WHERE id = 2", []).unwrap();
+        assert!(report(&db, "default = { copies = 2, locations = 2 }", all_files()).1.contains("wedding"));
         db.execute("UPDATE device SET location = 'offsite' WHERE id = 2", []).unwrap();
         assert!(!report(&db, "default = { copies = 2, locations = 2 }", all_files()).1.contains("wedding"));
     }

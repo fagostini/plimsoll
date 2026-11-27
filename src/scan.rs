@@ -33,6 +33,8 @@ const COMMIT_EVERY: Duration = Duration::from_secs(2);
 
 pub struct Options {
     pub excludes: Vec<String>,
+    /// Catalog dot-files and dot-folders too.
+    pub hidden: bool,
     pub jobs: usize,
 }
 
@@ -131,8 +133,8 @@ pub fn scan(
 ) -> Result<Stats> {
     let t0 = Instant::now();
     db.execute(
-        "INSERT INTO scan(volume_id, prefix, started) VALUES (?1, ?2, ?3)",
-        params![vol_id, vol.prefix, now()],
+        "INSERT INTO scan(volume_id, prefix, started, root) VALUES (?1, ?2, ?3, ?4)",
+        params![vol_id, vol.prefix, now(), vol.scan_root.to_string_lossy()],
     )?;
     let scan_id = db.last_insert_rowid();
 
@@ -141,7 +143,8 @@ pub fn scan(
         ov.add(&format!("!{pat}"))?;
     }
     let walker = ignore::WalkBuilder::new(&vol.scan_root)
-        .standard_filters(false) // include hidden files; no .gitignore semantics
+        .standard_filters(false) // no .gitignore semantics
+        .hidden(!opts.hidden)
         .overrides(ov.build()?)
         .same_file_system(true)
         .follow_links(false)
@@ -337,13 +340,33 @@ mod tests {
 
     fn run(db: &mut Connection, v: &Volume) -> Stats {
         let id = store::upsert_volume(db, v, false).unwrap();
-        scan(db, v, id, &Options { excludes: vec!["*.tmp".into()], jobs: 3 }, |_| {}).unwrap()
+        scan(db, v, id, &Options { excludes: vec!["*.tmp".into()], hidden: true, jobs: 3 }, |_| {}).unwrap()
     }
 
     fn state(db: &Connection, path: &str) -> Option<(String, Option<Vec<u8>>)> {
         db.query_row("SELECT state, hash FROM file WHERE path=?1", [path.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .unwrap()
+    }
+
+    #[test]
+    fn hidden_files_opt_in() {
+        let t = tempdir("hidden");
+        let root = &t.0;
+        for p in ["a.txt", ".dot", ".cfg/x"] {
+            let p = root.join(p);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, "x").unwrap();
+        }
+        let mut db = store::open(&root.join("ledger.db")).unwrap();
+        let v = vol(root, "");
+        let id = store::upsert_volume(&db, &v, false).unwrap();
+        let mut go = |hidden| scan(&mut db, &v, id, &Options { excludes: vec!["ledger.db*".into()], hidden, jobs: 1 }, |_| {}).unwrap();
+        assert_eq!(go(true).files, 3);
+        let s = go(false);
+        assert_eq!((s.files, s.gone), (1, 2));
+        assert_eq!(go(true).files, 3);
+        assert_eq!(state(&db, ".cfg/x").unwrap().0, "ok");
     }
 
     #[test]
@@ -413,7 +436,7 @@ mod tests {
 
         // Simulate Ctrl-C: the progress callback panics after the first commit.
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scan(&mut db, &v, id, &Options { excludes: vec![], jobs: 1 }, |_| panic!("interrupted")).unwrap();
+            scan(&mut db, &v, id, &Options { excludes: vec![], hidden: false, jobs: 1 }, |_| panic!("interrupted")).unwrap();
         }));
         assert!(r.is_err());
         let done: i64 = db.query_row("SELECT count(*) FROM file WHERE hash IS NOT NULL", [], |r| r.get(0)).unwrap();

@@ -44,9 +44,10 @@ slint::slint! {
         in-out property <string> location-text;
         in-out property <string> scan-path;
         in-out property <string> scan-label;
+        in-out property <bool> scan-hidden;
         callback refresh();
         callback pick-folder();
-        callback scan-new(string, string);
+        callback scan-new(string, string, bool);
         callback rescan(int);
         callback verify(int);
         callback set-location(int, string);
@@ -87,7 +88,7 @@ slint::slint! {
             { tab: 0, title: "Welcome to Plimsoll",
               body: "Plimsoll keeps a catalog of every file on every drive you own.\n\nIt tells you:\n•  where the copies of a file are\n•  which files exist only once\n•  whether a drive is safe to wipe\n\nIt never changes, moves or deletes your files." },
             { tab: 0, title: "1. Catalog a drive",
-              body: "•  Plug in a drive and click Choose…\n•  Optionally give it a label\n•  Click Scan\n\nRepeat for every drive, phone or cloud folder you own." },
+              body: "•  Plug in a drive and click Choose…\n•  Optionally give it a label\n•  Tick Include hidden files to catalog dot-files (needed before Retire can call a drive safe)\n•  Click Scan\n\nRepeat for every drive, phone or cloud folder you own." },
             { tab: 0, title: "2. Keep the catalog current",
               body: "Select a drive in the table, then:\n\n•  Rescan: picks up changes\n•  Verify: catches silent corruption\n•  Set location: home, offsite…" },
             { tab: 1, title: "3. Browse and find",
@@ -132,7 +133,8 @@ slint::slint! {
                             LineEdit { placeholder-text: "Drive or folder to catalog, or rclone REMOTE:path"; text <=> root.scan-path; }
                             Button { text: "Choose…"; clicked => { root.pick-folder(); } }
                             LineEdit { placeholder-text: "Label (optional)"; text <=> root.scan-label; width: 180px; }
-                            Button { text: "Scan"; primary: true; enabled: root.scan-path != "" && !root.busy; clicked => { root.scan-new(root.scan-path, root.scan-label); } }
+                            CheckBox { text: "Include hidden files"; checked <=> root.scan-hidden; }
+                            Button { text: "Scan"; primary: true; enabled: root.scan-path != "" && !root.busy; clicked => { root.scan-new(root.scan-path, root.scan-label, root.scan-hidden); } }
                         }
                         Report { text: root.vol-report; vertical-stretch: 1; }
                     }
@@ -238,7 +240,9 @@ slint::slint! {
 struct Vol {
     id: i64,
     label: String,
-    mount: String,
+    /// What Rescan/Verify read: the path last scanned (a folder, a remote:path), not the whole mount.
+    root: String,
+    cloud: bool,
 }
 
 #[derive(Default)]
@@ -296,7 +300,7 @@ fn main() -> Result<()> {
             match ledger().and_then(|db| query::volume_rows(&db)) {
                 Ok(v) => {
                     let mut s = st.borrow_mut();
-                    s.vols = v.iter().map(|(id, r, m)| Vol { id: *id, label: r[0].clone(), mount: m.clone() }).collect();
+                    s.vols = v.iter().map(|(id, r, m)| Vol { id: *id, label: r[0].clone(), root: m.clone(), cloud: r[1].starts_with("rclone:") }).collect();
                     let names: Vec<SharedString> =
                         std::iter::once("All volumes".into()).chain(s.vols.iter().map(|v| v.label.as_str().into())).collect();
                     ui.set_volume_names(ModelRc::new(VecModel::from(names)));
@@ -384,8 +388,12 @@ fn main() -> Result<()> {
     });
     ui.on_scan_new({
         let run = run.clone();
-        move |path, label| {
+        move |path, label, hidden| {
+            // Unticked sends nothing: new volumes skip hidden files, known ones keep their setting.
             let mut a = vec!["scan".to_string(), path.to_string()];
+            if hidden {
+                a.push("--hidden".into());
+            }
             if !label.trim().is_empty() {
                 a.extend(["--label".into(), label.trim().to_string()]);
             }
@@ -394,24 +402,24 @@ fn main() -> Result<()> {
     });
     let mount_of = {
         let st = st.clone();
-        move |row: i32| st.borrow().vols.get(row as usize).map(|v| v.mount.clone())
+        move |row: i32| st.borrow().vols.get(row as usize).map(|v| (v.root.clone(), v.cloud))
     };
     ui.on_rescan({
         let (run, mount_of, ui) = (run.clone(), mount_of.clone(), ui.as_weak());
         move |row| match mount_of(row) {
-            Some(m) if !m.contains(':') && !std::path::Path::new(&m).is_dir() => {
+            Some((m, false)) if !std::path::Path::new(&m).is_dir() => {
                 ui.unwrap().set_status(format!("{m} is not mounted; plug the drive in first").into())
             }
-            Some(m) => run(vec!["scan".into(), m]),
+            Some((m, _)) => run(vec!["scan".into(), m]),
             None => {}
         }
     });
     ui.on_verify({
         let (run, mount_of, ui) = (run.clone(), mount_of.clone(), ui.as_weak());
         move |row| match mount_of(row) {
-            Some(m) if m.contains(':') => ui.unwrap().set_status("cloud copies are checked by rescanning (provider hashes)".into()),
-            Some(m) if !std::path::Path::new(&m).is_dir() => ui.unwrap().set_status(format!("{m} is not mounted").into()),
-            Some(m) => run(vec!["verify".into(), m]),
+            Some((_, true)) => ui.unwrap().set_status("cloud copies are checked by rescanning (provider hashes)".into()),
+            Some((m, _)) if !std::path::Path::new(&m).is_dir() => ui.unwrap().set_status(format!("{m} is not mounted").into()),
+            Some((m, _)) => run(vec!["verify".into(), m]),
             None => {}
         }
     });

@@ -271,7 +271,7 @@ mod tests {
         let (va, vb) = (vol(&a, "ua", "disk-a", "A"), vol(&b, "ub", "disk-b", "B"));
         for v in [&va, &vb] {
             let id = store::upsert_volume(&db, v, false).unwrap();
-            scan::scan(&mut db, v, id, &scan::Options { excludes: vec![], jobs: 1 }, |_| {}).unwrap();
+            scan::scan(&mut db, v, id, &scan::Options { excludes: vec![], hidden: true, jobs: 1 }, |_| {}).unwrap();
         }
 
         let (s, out) = run(&mut db, &va);
@@ -313,7 +313,7 @@ mod tests {
         let mut db = store::open(&base.join("ledger.db")).unwrap();
         let v = vol(&a, "ua", "disk-a", "A");
         let id = store::upsert_volume(&db, &v, false).unwrap();
-        scan::scan(&mut db, &v, id, &scan::Options { excludes: vec![], jobs: 1 }, |_| {}).unwrap();
+        scan::scan(&mut db, &v, id, &scan::Options { excludes: vec![], hidden: true, jobs: 1 }, |_| {}).unwrap();
         db.execute("UPDATE file SET verified_at = 100 WHERE path = CAST('f3' AS BLOB)", []).unwrap();
 
         let mut out = Vec::new();
