@@ -55,6 +55,7 @@ slint::slint! {
         callback set-location(int, string);
         callback export(int);
         callback forget(int);
+        callback stop();
         callback vol-selected(int);
 
         // Browse
@@ -128,16 +129,17 @@ slint::slint! {
                         HorizontalBox {
                             Button { text: "Rescan"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.rescan(root.vol-row, root.scan-hidden); } }
                             Button { text: "Verify"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.verify(root.vol-row); } }
+                            Button { text: "Stop"; enabled: root.busy; clicked => { root.stop(); } }
                             Button { text: "Export CSV…"; enabled: root.vol-row >= 0; clicked => { root.export(root.vol-row); } }
                             Button { text: "Forget…"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.forget(root.vol-row); } }
-                            LineEdit { placeholder-text: "Location (home, offsite…)"; text <=> root.location-text; }
-                            Button { text: "Set location"; enabled: root.vol-row >= 0; clicked => { root.set-location(root.vol-row, root.location-text); } }
+                            LineEdit { placeholder-text: "Location (home, offsite…)"; text <=> root.location-text; enabled: !root.busy; }
+                            Button { text: "Set location"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.set-location(root.vol-row, root.location-text); } }
                         }
                         HorizontalBox {
-                            LineEdit { placeholder-text: "Drive or folder to catalog, or rclone REMOTE:path"; text <=> root.scan-path; }
-                            Button { text: "Choose…"; clicked => { root.pick-folder(); } }
-                            LineEdit { placeholder-text: "Label (optional)"; text <=> root.scan-label; width: 180px; }
-                            CheckBox { text: "Include hidden files"; checked <=> root.scan-hidden; }
+                            LineEdit { placeholder-text: "Drive or folder to catalog, or rclone REMOTE:path"; text <=> root.scan-path; enabled: !root.busy; }
+                            Button { text: "Choose…"; enabled: !root.busy; clicked => { root.pick-folder(); } }
+                            LineEdit { placeholder-text: "Label (optional)"; text <=> root.scan-label; width: 180px; enabled: !root.busy; }
+                            CheckBox { text: "Include hidden files"; checked <=> root.scan-hidden; enabled: !root.busy; }
                             Button { text: "Scan"; primary: true; enabled: root.scan-path != "" && !root.busy; clicked => { root.scan-new(root.scan-path, root.scan-label, root.scan-hidden); } }
                         }
                         Report { text: root.vol-report; vertical-stretch: 1; }
@@ -344,13 +346,15 @@ fn main() -> Result<()> {
     ui.on_refresh(refresh.clone());
 
     // Runs `plimsoll ARGS…` in the background; stderr's last line is the status, stdout the report.
+    // The CLI child while it runs, so Stop can kill it. Scans are resumable, so killing is safe.
+    let running: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
     let run = {
-        let ui = ui.as_weak();
+        let (ui, running) = (ui.as_weak(), running.clone());
         move |args: Vec<String>| {
             let handle = ui.clone();
             ui.unwrap().set_busy(true);
             ui.unwrap().set_vol_report(format!("plimsoll {}\n", args.join(" ")).into());
-            let cli = cli.clone();
+            let (cli, running) = (cli.clone(), running.clone());
             std::thread::spawn(move || {
                 let set = |status: String, report: Option<String>, done: bool| {
                     let _ = handle.upgrade_in_event_loop(move |ui| {
@@ -377,6 +381,7 @@ fn main() -> Result<()> {
                     s
                 });
                 let (mut err, mut log, mut line) = (child.stderr.take().expect("piped"), String::new(), Vec::new());
+                *running.lock().unwrap() = Some(child);
                 let mut buf = [0u8; 4096];
                 while let Ok(n @ 1..) = err.read(&mut buf) {
                     for &b in &buf[..n] {
@@ -395,9 +400,15 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                let child = running.lock().unwrap().take();
+                let code = match child.map(|mut c| c.wait()) {
+                    Some(Ok(s)) if s.code().is_none() => -2, // killed by a signal: Stop
+                    Some(Ok(s)) => s.code().unwrap_or(-1),
+                    _ => -1,
+                };
                 let report = format!("plimsoll {}\n\n{log}{}", args.join(" "), out.join().unwrap_or_default());
                 let verdict = match code {
+                    -2 => "stopped; Rescan picks up where it left off".to_string(),
                     0 => "done".to_string(),
                     1 => "done: problems found (see report)".to_string(),
                     c => format!("finished with errors (exit {c}; see report)"),
@@ -407,6 +418,11 @@ fn main() -> Result<()> {
         }
     };
     let run = Rc::new(run);
+    ui.on_stop(move || {
+        if let Some(c) = running.lock().unwrap().as_mut() {
+            let _ = c.kill();
+        }
+    });
 
     ui.on_pick_folder({
         let ui = ui.as_weak();

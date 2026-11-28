@@ -121,7 +121,8 @@ pub fn volume_rows(db: &Connection) -> Result<Vec<(i64, [String; 8], String)>> {
            (SELECT count(*) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT coalesce(sum(size), 0) FROM file f WHERE f.volume_id = v.id AND f.state != 'gone'),
            (SELECT datetime(max(finished), 'unixepoch', 'localtime') FROM scan s WHERE s.volume_id = v.id)
-           , v.id, {}
+           , v.id, {},
+           (SELECT finished IS NULL FROM scan s WHERE s.volume_id = v.id ORDER BY s.id DESC LIMIT 1)
          FROM volume v JOIN device d ON d.id = v.device_id ORDER BY d.serial, v.label",
         crate::store::RESCAN_ROOT
     ))?;
@@ -131,7 +132,13 @@ pub fn volume_rows(db: &Connection) -> Result<Vec<(i64, [String; 8], String)>> {
             r.get(1)?,
             r.get::<_, i64>(5)?.to_string(),
             human(r.get::<_, i64>(6)? as u64),
-            r.get::<_, Option<String>>(7)?.unwrap_or_else(|| "never".into()),
+            // Newest scan stopped or still running: say so up front (the column is narrow in the GUI).
+            match (r.get::<_, Option<String>>(7)?, r.get::<_, Option<bool>>(10)? == Some(true)) {
+                (None, false) => "never".into(),
+                (None, true) => "incomplete".into(),
+                (Some(t), false) => t,
+                (Some(t), true) => format!("incomplete; last full {t}"),
+            },
             r.get(4)?,
             r.get(3)?,
             r.get(2)?,
