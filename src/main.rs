@@ -103,6 +103,9 @@ enum Cmd {
     },
     /// Show or set where a volume's disk is kept (e.g. home, offsite); "" clears it
     Location { volume: String, name: Option<String> },
+    /// Remove a volume and its catalogued files from the ledger (scanned by mistake, or wiped).
+    /// Files on the drive are not touched; scan it again to bring it back
+    Forget { volume: String },
     /// Can this volume be wiped? Exit 0 only if every file keeps its required copies elsewhere
     Retire {
         volume: String,
@@ -239,6 +242,13 @@ fn run() -> Result<()> {
                     writeln!(out, "{}", loc.as_deref().unwrap_or("-"))?;
                 }
             }
+        }
+        Cmd::Forget { volume } => {
+            let mut db = ledger()?;
+            let (id, label) = query::resolve_volume(&db, &volume)?
+                .with_context(|| format!("no volume called \"{volume}\" (see `plimsoll volumes`)"))?;
+            let files = store::forget(&mut db, id)?;
+            writeln!(out, "forgot {label} ({files} files)")?;
         }
         Cmd::Scan { path, label, .. } if !path.exists() && cloud::remote(&path.to_string_lossy(), None)?.is_some() => {
             let explicit = label.is_some();

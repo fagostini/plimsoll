@@ -67,6 +67,8 @@ plimsoll at-risk --min-size 1M                       # files below policy, large
 plimsoll retire Archive1                             # exit 0 only if safe to wipe
 plimsoll verify /media/me/Archive2 --budget 2h       # catch silent corruption
 plimsoll export Archive2 > archive2.csv
+plimsoll scan /media/me/Archive2 --no-hidden        # stop cataloguing dot-files; ones already listed are marked gone
+plimsoll forget Archive1                             # drop a wiped or mistaken volume from the ledger (drive untouched)
 plimsoll watch                                       # on plug-in, ask, then rescan + verify
 ```
 

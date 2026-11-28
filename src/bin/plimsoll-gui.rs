@@ -49,10 +49,11 @@ slint::slint! {
         callback refresh();
         callback pick-folder();
         callback scan-new(string, string, bool);
-        callback rescan(int);
+        callback rescan(int, bool);
         callback verify(int);
         callback set-location(int, string);
         callback export(int);
+        callback forget(int);
         callback vol-selected(int);
 
         // Browse
@@ -124,9 +125,10 @@ slint::slint! {
                             current-row-changed(i) => { root.vol-selected(i); }
                         }
                         HorizontalBox {
-                            Button { text: "Rescan"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.rescan(root.vol-row); } }
+                            Button { text: "Rescan"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.rescan(root.vol-row, root.scan-hidden); } }
                             Button { text: "Verify"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.verify(root.vol-row); } }
                             Button { text: "Export CSV…"; enabled: root.vol-row >= 0; clicked => { root.export(root.vol-row); } }
+                            Button { text: "Forget…"; enabled: root.vol-row >= 0 && !root.busy; clicked => { root.forget(root.vol-row); } }
                             LineEdit { placeholder-text: "Location (home, offsite…)"; text <=> root.location-text; }
                             Button { text: "Set location"; enabled: root.vol-row >= 0; clicked => { root.set-location(root.vol-row, root.location-text); } }
                         }
@@ -410,11 +412,13 @@ fn main() -> Result<()> {
     };
     ui.on_rescan({
         let (run, mount_of, ui) = (run.clone(), mount_of.clone(), ui.as_weak());
-        move |row| match mount_of(row) {
+        move |row, hidden| match mount_of(row) {
             Some((m, false)) if !std::path::Path::new(&m).is_dir() => {
                 ui.unwrap().set_status(format!("{m} is not mounted; plug the drive in first").into())
             }
-            Some((m, _)) => run(vec!["scan".into(), m]),
+            // The checkbox mirrors the volume's setting (see vol-selected), so unticking it here
+            // turns hidden files off: already-catalogued ones are marked gone.
+            Some((m, _)) => run(vec!["scan".into(), m, if hidden { "--hidden" } else { "--no-hidden" }.into()]),
             None => {}
         }
     });
@@ -431,16 +435,18 @@ fn main() -> Result<()> {
         let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
         move |row| {
             let Some(id) = st.borrow().vols.get(row as usize).map(|v| v.id) else { return };
-            let loc: Option<String> = ledger()
+            let (loc, hidden): (Option<String>, bool) = ledger()
                 .and_then(|db| {
                     Ok(db.query_row(
-                        "SELECT location FROM device WHERE id = (SELECT device_id FROM volume WHERE id = ?1)",
+                        "SELECT d.location, v.hidden FROM volume v JOIN device d ON d.id = v.device_id WHERE v.id = ?1",
                         [id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?)
                 })
-                .unwrap_or(None);
-            ui.unwrap().set_location_text(loc.unwrap_or_default().into());
+                .unwrap_or((None, false));
+            let ui = ui.unwrap();
+            ui.set_location_text(loc.unwrap_or_default().into());
+            ui.set_scan_hidden(hidden);
         }
     });
     ui.on_set_location({
@@ -474,6 +480,35 @@ fn main() -> Result<()> {
                 Ok(()) => format!("exported {label} to {}", file.display()).into(),
                 Err(e) => format!("{e:#}").into(),
             });
+        }
+    });
+    ui.on_forget({
+        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        move |row| {
+            let Some((id, label)) = st.borrow().vols.get(row as usize).map(|v| (v.id, v.label.clone())) else { return };
+            let yes = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Warning)
+                .set_title("Forget volume")
+                .set_description(format!(
+                    "Remove \"{label}\" and its catalogued files from the ledger?\n\n\
+                     Files on the drive are not touched. Its copies stop counting \
+                     towards other files' policies until you scan it again."
+                ))
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show();
+            if yes != rfd::MessageDialogResult::Yes {
+                return;
+            }
+            let r = ledger().and_then(|mut db| store::forget(&mut db, id));
+            let ui = ui.unwrap();
+            match r {
+                Ok(files) => {
+                    ui.set_vol_row(-1);
+                    ui.invoke_refresh();
+                    ui.set_status(format!("forgot {label} ({files} files)").into());
+                }
+                Err(e) => ui.set_status(format!("{e:#}").into()),
+            }
         }
     });
 

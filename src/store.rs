@@ -228,8 +228,40 @@ pub fn import(db: &mut Connection, bundle: &Path) -> Result<Vec<(String, i64, bo
     r
 }
 
+/// Drop a volume and everything catalogued on it from the ledger; returns the number of
+/// file rows removed. Nothing on the drive is touched. The disk's device row (and its
+/// location) stays, so rescanning the same disk later picks its location back up.
+pub fn forget(db: &mut Connection, volume_id: i64) -> Result<usize> {
+    let tx = db.transaction()?;
+    let files = tx.execute("DELETE FROM file WHERE volume_id = ?1", [volume_id])?;
+    tx.execute("DELETE FROM scan WHERE volume_id = ?1", [volume_id])?;
+    tx.execute("DELETE FROM volume WHERE id = ?1", [volume_id])?;
+    tx.commit()?;
+    Ok(files)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forget_drops_only_that_volume() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(&format!(
+            "{}
+             INSERT INTO device(id, serial, location) VALUES (1, 'disk', 'home');
+             INSERT INTO volume(id, uuid, device_id, label, fstype) VALUES (1, 'a', 1, 'A', 'ext4'), (2, 'b', 1, 'B', 'ext4');
+             INSERT INTO scan(id, volume_id, prefix, started) VALUES (1, 1, x'', 0), (2, 2, x'', 0);
+             INSERT INTO file(volume_id, path, size, mtime_ns, seen_at) VALUES (1, 'x', 1, 0, 1), (1, 'y', 1, 0, 1), (2, 'x', 1, 0, 2);",
+            super::SCHEMA
+        ))
+        .unwrap();
+        assert_eq!(super::forget(&mut db, 1).unwrap(), 2);
+        let n = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(n("SELECT count(*) FROM volume"), 1);
+        assert_eq!(n("SELECT count(*) FROM scan"), 1);
+        assert_eq!(n("SELECT count(*) FROM file"), 1);
+        assert_eq!(n("SELECT count(*) FROM device WHERE location = 'home'"), 1);
+    }
+
     #[test]
     fn cloud_rows_take_the_blake3_of_their_local_twin() {
         let db = rusqlite::Connection::open_in_memory().unwrap();
