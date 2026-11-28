@@ -58,7 +58,7 @@ plimsoll scan /media/me/Archive2 --label Archive2   # catalog a drive (resumable
 plimsoll scan /media/me/Archive2 --hidden           # include dot-files (skipped by default; remembered per drive; retire needs it)
 plimsoll scan "/run/user/1000/gvfs/mtp:host=…/Internal shared storage"   # an Android phone over USB
 plimsoll scan gdrive:Photos                          # an rclone remote: lists provider hashes, never downloads
-plimsoll volumes                                     # what's catalogued
+plimsoll volumes                                     # what's catalogued; "incomplete" = last scan was interrupted
 plimsoll find 'IMG_2014*.CR2'                        # works with drives unplugged
 plimsoll ls Archive2:/Photos/2014
 plimsoll copies ~/Pictures/wedding.jpg               # exit 1 if below policy
@@ -72,7 +72,9 @@ plimsoll forget Archive1                             # drop a wiped or mistaken 
 plimsoll watch                                       # on plug-in, ask, then rescan + verify
 ```
 
-The desktop app (`plimsoll-gui`) covers the same flows.
+The desktop app (`plimsoll-gui`) covers the same flows. A running scan or verify can be
+stopped at any time (Ctrl+C on the CLI, **Stop** in the app); nothing is lost, and the next
+scan of that drive picks up where it left off.
 
 ### Copy policy
 
