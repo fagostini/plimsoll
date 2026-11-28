@@ -34,6 +34,7 @@ slint::slint! {
         preferred-height: 720px;
 
         in property <string> status;
+        in property <string> version;
         in property <bool> busy;
         in property <[string]> volume-names;      // for the combo boxes; index 0 = "All volumes"
 
@@ -195,6 +196,7 @@ slint::slint! {
             HorizontalBox {
                 padding: 0;
                 Text { text: root.status; color: #888; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
+                Text { text: root.version; color: #888; vertical-alignment: center; }
                 Button { text: "?"; accessible-label: "Tutorial"; enabled: root.tour-step < 0; clicked => { root.show-step(0); } }
             }
         }
@@ -276,6 +278,8 @@ fn main() -> Result<()> {
     let cli = std::env::current_exe()?.with_file_name("plimsoll");
 
     let ui = App::new()?;
+    let commit = env!("PLIMSOLL_COMMIT");
+    ui.set_version(if commit.is_empty() { concat!("v", env!("CARGO_PKG_VERSION")).into() } else { format!("v{} ({commit})", env!("CARGO_PKG_VERSION")).into() });
     // The renderer doesn't resolve the generic "monospace"; name a font each OS ships.
     let mono = if cfg!(target_os = "macos") { "Menlo" } else if cfg!(windows) { "Consolas" } else { "DejaVu Sans Mono" };
     ui.global::<Mono>().set_family(mono.into());
