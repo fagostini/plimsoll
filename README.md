@@ -76,6 +76,24 @@ The desktop app (`plimsoll-gui`) covers the same flows. A running scan or verify
 stopped at any time (Ctrl+C on the CLI, **Stop** in the app); nothing is lost, and the next
 scan of that drive picks up where it left off.
 
+### Parallel scans
+
+Scan several drives at once by running one `plimsoll scan` per drive in separate terminals;
+they share the ledger safely. It only pays off when the drives don't share bandwidth: check
+`lsusb -t`, where drives under different `Bus` numbers read in parallel and drives on one bus
+or hub split it. Two partitions of one disk are slower in parallel than one after the other.
+A scan started while another is running prints a reminder. The app and `plimsoll watch` still
+run one job at a time.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done; nothing wrong |
+| 1 | A negative answer: corrupt files (`verify`), below policy (`copies`, `at-risk`), not safe to wipe (`retire`), no match (`find`) |
+| 2 | Done, but some files couldn't be read (`scan`, `verify`); also bad command-line arguments |
+| 3 | The command failed (see the error message) |
+
 ### Copy policy
 
 `~/.config/plimsoll/policy.toml` (default: 2 copies everywhere).
