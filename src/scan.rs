@@ -132,6 +132,7 @@ pub fn scan(
     mut progress: impl FnMut(&Stats),
 ) -> Result<Stats> {
     let t0 = Instant::now();
+    let _lock = warn_if_concurrent(db);
     db.execute(
         "INSERT INTO scan(volume_id, prefix, started, root) VALUES (?1, ?2, ?3, ?4)",
         params![vol_id, vol.prefix, now(), vol.scan_root.to_string_lossy()],
@@ -212,6 +213,24 @@ pub fn scan(
     Ok(st)
 }
 
+/// Holds `<ledger>.scan-lock` for the scan; if another scan already holds it, say so.
+/// ponytail: only the first scan holds the lock, so a third scan started after
+/// the first finishes won't warn; a lock per scan if that ever matters.
+fn warn_if_concurrent(db: &Connection) -> Option<File> {
+    let lock = File::create(format!("{}.scan-lock", db.path().filter(|p| !p.is_empty())?)).ok()?;
+    match lock.try_lock() {
+        Ok(()) => Some(lock),
+        Err(_) => {
+            eprintln!(
+                "warning: another scan is already running on this ledger. Fine for drives on \
+                 separate USB buses; drives sharing a bus or hub (see `lsusb -t`) split its \
+                 bandwidth, and two partitions of one disk are slower in parallel than in turn"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process(
     db: &mut Connection,
@@ -236,7 +255,9 @@ fn process(
                 "SELECT id, size, mtime_ns, inode, hash IS NOT NULL AND sha1 IS NOT NULL FROM file WHERE volume_id=?1 AND path=?2",
             )?;
             let mut touch = tx.prepare_cached(
-                "UPDATE file SET seen_at=?2, state=CASE state WHEN 'gone' THEN 'ok' ELSE state END WHERE id=?1",
+                // max(): two scans of one volume at once must not move seen_at back, or the newer
+                // scan's gone pass would mark files it saw as gone.
+                "UPDATE file SET seen_at=max(seen_at, ?2), state=CASE state WHEN 'gone' THEN 'ok' ELSE state END WHERE id=?1",
             )?;
             for e in batch {
                 st.files += 1;
@@ -267,9 +288,9 @@ fn process(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, 'ok', ?9)
          ON CONFLICT(volume_id, path) DO UPDATE SET size=excluded.size, mtime_ns=excluded.mtime_ns,
            inode=excluded.inode, hash=excluded.hash, hashed_at=excluded.hashed_at,
-           verified_at=excluded.verified_at, seen_at=excluded.seen_at, state='ok', sha1=excluded.sha1";
+           verified_at=excluded.verified_at, seen_at=max(seen_at, excluded.seen_at), state='ok', sha1=excluded.sha1";
     let db: &Connection = db;
-    db.execute_batch("BEGIN")?;
+    let mut writes = Vec::new();
     let mut last_commit = Instant::now();
     parallel(&changed, jobs, |e| hash_file(&e.abs, e.size, e.mtime_ns), |i, res| {
         let e = &changed[i];
@@ -291,17 +312,19 @@ fn process(
             }
         };
         let hashed_at = hash.as_ref().map(|_| now());
-        db.prepare_cached(upsert_sql)?
-            .execute(params![vol_id, e.rel, size, mt, e.inode, hash, hashed_at, scan_id, sha1])?;
+        writes.push((
+            upsert_sql,
+            vec![vol_id.into(), e.rel.clone().into(), size.into(), mt.into(), e.inode.into(), hash.into(), hashed_at.into(), scan_id.into(), sha1.into()],
+        ));
         if last_commit.elapsed() >= COMMIT_EVERY {
-            db.execute_batch("COMMIT; BEGIN")?;
+            crate::store::flush(db, &mut writes)?;
             last_commit = Instant::now();
             st.elapsed = t0.elapsed();
             progress(st);
         }
         Ok(())
     })?;
-    db.execute_batch("COMMIT")?;
+    crate::store::flush(db, &mut writes)?;
     st.elapsed = t0.elapsed();
     progress(st);
     Ok(())
@@ -347,6 +370,24 @@ mod tests {
         db.query_row("SELECT state, hash FROM file WHERE path=?1", [path.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()
             .unwrap()
+    }
+
+    #[test]
+    fn older_concurrent_scan_never_moves_seen_at_back() {
+        let t = tempdir("seen");
+        let root = &t.0;
+        fs::write(root.join("a"), "x").unwrap();
+        let mut db = store::open(&root.join("ledger.db")).unwrap();
+        let v = vol(root, "");
+        run(&mut db, &v);
+        // Older scan 2 and newer scan 3 of one volume overlap: 3 sees `a` first, then 2 does.
+        db.execute_batch("INSERT INTO scan(id, volume_id, prefix, started) VALUES (2, 1, x'', 0), (3, 1, x'', 0)").unwrap();
+        db.execute("UPDATE file SET seen_at = 3 WHERE path = CAST('a' AS BLOB)", []).unwrap();
+        let mut st = Stats::default();
+        let e = Entry { abs: root.join("a"), rel: b"a".to_vec(), size: 1, mtime_ns: mtime_ns(&fs::metadata(root.join("a")).unwrap()), inode: None };
+        process(&mut db, &v, 1, 2, 1, vec![e], &mut st, &mut |_| {}, Instant::now()).unwrap();
+        let seen: i64 = db.query_row("SELECT seen_at FROM file WHERE path = CAST('a' AS BLOB)", [], |r| r.get(0)).unwrap();
+        assert_eq!(seen, 3, "scan 3's gone pass would otherwise mark `a` gone");
     }
 
     #[test]

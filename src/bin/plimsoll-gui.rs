@@ -411,6 +411,7 @@ fn main() -> Result<()> {
                     -2 => "stopped; Rescan picks up where it left off".to_string(),
                     0 => "done".to_string(),
                     1 => "done: problems found (see report)".to_string(),
+                    3 => "failed (see report)".to_string(),
                     c => format!("finished with errors (exit {c}; see report)"),
                 };
                 set(verdict, Some(report), true);

@@ -79,26 +79,57 @@ pub fn default_path() -> PathBuf {
     base.join("plimsoll/ledger.db")
 }
 
+/// Run buffered writes in one short transaction. The write lock is held for
+/// milliseconds instead of across hashing, so parallel scans take turns fairly.
+pub fn flush(db: &Connection, writes: &mut Vec<(&'static str, Vec<rusqlite::types::Value>)>) -> Result<()> {
+    if writes.is_empty() {
+        return Ok(());
+    }
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    for (sql, args) in writes.drain(..) {
+        db.prepare_cached(sql)?.execute(rusqlite::params_from_iter(args))?;
+    }
+    db.execute_batch("COMMIT")?;
+    Ok(())
+}
+
 pub fn open(path: &Path) -> Result<Connection> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let db = Connection::open(path).with_context(|| format!("cannot open ledger {}", path.display()))?;
+    let mut db = Connection::open(path).with_context(|| format!("cannot open ledger {}", path.display()))?;
+    // Parallel scans of different drives (one process each) take turns writing;
+    // a forget or end-of-scan cloud match can hold the lock well past the 5s default.
+    db.busy_timeout(std::time::Duration::from_secs(600))?;
+    // Take the write lock at BEGIN: a read-then-write transaction in WAL mode fails
+    // at once, without waiting, if another process wrote in between.
+    db.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON;")?;
-    let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let version = |db: &Connection| -> rusqlite::Result<i64> { db.query_row("PRAGMA user_version", [], |r| r.get(0)) };
+    if version(&db)? == SCHEMA_VERSION {
+        return Ok(db); // the usual case: no lock, so queries never wait behind a scan or forget
+    }
+    // Write lock, then read the version again, so two processes opening a fresh or
+    // old ledger at once don't both try to create or upgrade the schema.
+    db.execute_batch("BEGIN IMMEDIATE")?;
+    let v = version(&db)?;
     match v {
-        0 => db.execute_batch(&format!("BEGIN; {SCHEMA} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"))?,
+        0 => db.execute_batch(&format!("{SCHEMA} PRAGMA user_version={SCHEMA_VERSION};"))?,
         1..SCHEMA_VERSION => {
             let steps = [V2, V3][v as usize - 1..].concat();
-            db.execute_batch(&format!("BEGIN; {steps} PRAGMA user_version={SCHEMA_VERSION}; COMMIT;"))?;
+            db.execute_batch(&format!("{steps} PRAGMA user_version={SCHEMA_VERSION};"))?;
             if v < 2 {
                 eprintln!("note: ledger upgraded; the next scan of each volume re-reads files once to add SHA-1");
             }
             eprintln!("note: hidden files are now skipped; the next scan marks them gone. Keep them with scan --hidden");
         }
         SCHEMA_VERSION => {}
-        _ => bail!("ledger {} has schema v{v}; this plimsoll understands v{SCHEMA_VERSION}", path.display()),
+        _ => {
+            db.execute_batch("ROLLBACK")?;
+            bail!("ledger {} has schema v{v}; this plimsoll understands v{SCHEMA_VERSION}", path.display())
+        }
     }
+    db.execute_batch("COMMIT")?;
     Ok(db)
 }
 

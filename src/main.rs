@@ -124,12 +124,20 @@ enum Cmd {
     },
 }
 
-fn main() -> Result<()> {
-    // `plimsoll find … | head` closing the pipe early is not an error.
-    run().or_else(|e| match e.downcast_ref::<std::io::Error>() {
-        Some(io) if io.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-        _ => Err(e),
-    })
+/// Exit code when a command fails outright. Not 1: that is a negative answer (corrupt files,
+/// below policy, not safe to wipe, nothing found), and the watcher and GUI must tell them apart.
+const FAILED: i32 = 3;
+
+fn main() {
+    match run() {
+        Ok(()) => {}
+        // `plimsoll find … | head` closing the pipe early is not an error.
+        Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe) => {}
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            std::process::exit(FAILED);
+        }
+    }
 }
 
 fn run() -> Result<()> {

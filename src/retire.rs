@@ -39,6 +39,8 @@ struct Problems {
     short: Vec<String>,
     stale: Vec<String>,
     unhashed: Vec<String>,
+    /// Corrupt here and no good copy anywhere: wiping drops the last (damaged) bytes.
+    lost: Vec<String>,
     stale_volumes: Vec<String>,
     bytes_short: u64,
 }
@@ -111,6 +113,22 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
         // Files the policy doesn't ask to keep (copies = 0) may go unhashed.
         if policy.require(&path).copies > 0 {
             p.unhashed.push(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&path)));
+        }
+    }
+
+    // 2b. Corrupt with no good copy anywhere. Already damaged, but maybe partly recoverable
+    // (a read error can be one bad sector), so the drive is not safe to wipe yet.
+    let mut st = db.prepare(&format!(
+        "SELECT v.label, f.path FROM file f JOIN volume v ON v.id = f.volume_id
+         WHERE {in_targets} AND f.state = 'corrupt' AND f.size > 0
+           AND NOT EXISTS (SELECT 1 FROM file g WHERE g.hash = f.hash AND g.state = 'ok')
+         ORDER BY v.label, f.path"
+    ))?;
+    let mut rows = st.query(params![vol_id, o.whole_disk, device])?;
+    while let Some(r) = rows.next()? {
+        let path: Vec<u8> = r.get(1)?;
+        if policy.require(&path).copies > 0 {
+            p.lost.push(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&path)));
         }
     }
 
@@ -219,8 +237,17 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
         format!("{} {} not hashed yet (rescan first):", files(p.unhashed.len()), are(p.unhashed.len())),
         &p.unhashed,
     )?;
+    section(
+        w,
+        format!(
+            "{} {} corrupt with no good copy anywhere (recover what you can, or forget the drive's entry):",
+            files(p.lost.len()),
+            are(p.lost.len())
+        ),
+        &p.lost,
+    )?;
 
-    let safe = p.stale_volumes.is_empty() && p.short.is_empty() && p.stale.is_empty() && p.unhashed.is_empty();
+    let safe = p.stale_volumes.is_empty() && p.short.is_empty() && p.stale.is_empty() && p.unhashed.is_empty() && p.lost.is_empty();
     if safe {
         writeln!(w, "\n✓ SAFE to wipe: every file keeps its required copies elsewhere, verified within {} days.", o.max_age_days)?;
     } else {
@@ -286,6 +313,22 @@ mod tests {
         assert!(!safe);
         assert!(s.contains("A1:/Only/unique.bin") && s.contains("0 of 2 copies"), "{s}");
         assert!(!s.contains("a.jpg"), "{s}");
+    }
+
+    #[test]
+    fn corrupt_file_without_good_copy_blocks_retirement() {
+        let db = ledger();
+        add(&db, 1, "x", 1, 1);
+        add(&db, 3, "x", 1, 1);
+        add(&db, 4, "x", 1, 1);
+        add(&db, 1, "rotten.jpg", 2, 1);
+        db.execute("UPDATE file SET state = 'corrupt' WHERE path = CAST('rotten.jpg' AS BLOB)", []).unwrap();
+        let (safe, s) = run(&db, 1, false, "");
+        assert!(!safe && s.contains("A1:/rotten.jpg") && s.contains("no good copy anywhere"), "{s}");
+        // A good copy elsewhere: the corrupt one here can go.
+        add(&db, 3, "rotten.jpg", 2, 1);
+        add(&db, 4, "rotten.jpg", 2, 1);
+        assert!(run(&db, 1, false, "").0);
     }
 
     #[test]

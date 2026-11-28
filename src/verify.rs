@@ -127,7 +127,7 @@ pub fn verify(
     let mut bad: Vec<(String, String, Vec<u8>, i64, Option<i64>)> = Vec::new(); // (path, why, hash, id, inode)
     let mut recovered: Vec<String> = Vec::new();
 
-    db.execute_batch("BEGIN")?;
+    let mut writes = Vec::new();
     let mut last_commit = Instant::now();
     parallel(&cands, o.jobs, |c| check(c, coarse, deadline), |i, out| {
         let c = &cands[i];
@@ -141,7 +141,7 @@ pub fn verify(
                 s.errors += 1;
             }
             Outcome::Same => {
-                db.prepare_cached("UPDATE file SET verified_at = ?2, state = 'ok' WHERE id = ?1")?.execute(params![c.id, t])?;
+                writes.push(("UPDATE file SET verified_at = ?2, state = 'ok' WHERE id = ?1", vec![c.id.into(), t.into()]));
                 s.verified += 1;
                 s.bytes += c.size as u64;
                 if c.was_corrupt {
@@ -151,29 +151,29 @@ pub fn verify(
             }
             Outcome::Corrupt(why) => {
                 // Keep the recorded (good) hash: it is how the good copies are found.
-                db.prepare_cached("UPDATE file SET state = 'corrupt' WHERE id = ?1")?.execute([c.id])?;
+                writes.push(("UPDATE file SET state = 'corrupt' WHERE id = ?1", vec![c.id.into()]));
                 s.corrupt += 1;
                 bad.push((lossy(&c.rel), why, c.hash.clone(), c.id, c.inode));
             }
             Outcome::Edited { size, mtime, hash, sha1 } => {
-                db.prepare_cached(
+                writes.push((
                     "UPDATE file SET size = ?2, mtime_ns = ?3, hash = ?4, hashed_at = ?5, verified_at = ?5, state = 'ok',
                      sha1 = ?6 WHERE id = ?1",
-                )?
-                .execute(params![c.id, size, mtime, hash.to_vec(), t, sha1.to_vec()])?;
+                    vec![c.id.into(), size.into(), mtime.into(), hash.to_vec().into(), t.into(), sha1.to_vec().into()],
+                ));
                 s.edited += 1;
                 s.bytes += size as u64;
             }
         }
         if last_commit.elapsed() >= COMMIT_EVERY {
-            db.execute_batch("COMMIT; BEGIN")?;
+            crate::store::flush(db, &mut writes)?;
             last_commit = Instant::now();
             s.elapsed = t0.elapsed();
             progress(&s);
         }
         Ok(())
     })?;
-    db.execute_batch("COMMIT")?;
+    crate::store::flush(db, &mut writes)?;
     s.elapsed = t0.elapsed();
     progress(&s);
 

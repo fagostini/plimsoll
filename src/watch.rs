@@ -7,6 +7,7 @@ use crate::volume::{self, Volume};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
@@ -98,16 +99,23 @@ fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &
     volume::NO_WRITE.store(true, std::sync::atomic::Ordering::Relaxed);
     let vol: Volume = volume::identify(path, None)?;
     let db = crate::store::open(db_path)?;
-    let known: Option<(i64, String, String)> = db
+    // The folder last scanned, relative to the volume root: the absolute path changes when a
+    // drive mounts somewhere new (two drives with one label get `Label1`).
+    let known: Option<(i64, String, Vec<u8>)> = db
         .query_row(
-            &format!("SELECT v.id, v.label, {} FROM volume v WHERE v.uuid = ?1", crate::store::RESCAN_ROOT),
+            "SELECT v.id, v.label, coalesce((SELECT prefix FROM scan s WHERE s.volume_id = v.id
+                                             ORDER BY length(s.prefix) = 0 DESC, s.id DESC LIMIT 1), x'')
+             FROM volume v WHERE v.uuid = ?1",
             [&vol.uuid],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     drop(db);
     // A volume catalogued as a folder (e.g. Archive/Photos) is rescanned as that folder, not the whole drive.
-    let target = known.as_ref().map(|k| PathBuf::from(&k.2)).filter(|r| r.starts_with(path) && r.is_dir());
+    let target = known
+        .as_ref()
+        .map(|k| vol.mount_point.join(std::ffi::OsStr::from_bytes(&k.2)))
+        .filter(|r| r.starts_with(path) && r.is_dir());
     let path = target.as_deref().unwrap_or(path);
     // Child processes: same code path as the CLI, and a crash there can't kill the watcher.
     let run = |args: &[&str]| -> Result<i32> {
@@ -121,7 +129,11 @@ fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &
             return Ok(());
         }
         let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
-        let msg = if run(&["scan"])? == 2 { "catalogued, with read errors; check the drive" } else { "catalogued" };
+        let msg = match run(&["scan"])? {
+            0 => "catalogued",
+            2 => "catalogued, with read errors; check the drive",
+            _ => "scan failed; run `plimsoll scan` on it to see why",
+        };
         notify(&vol.label, msg);
         return Ok(());
     };
@@ -140,6 +152,13 @@ fn handle(exe: &Path, db_path: &Path, policy_path: &Path, path: &Path, budget: &
     let db = crate::store::open(db_path)?;
     let after = below_policy(&db, &policy, vol_id)?;
     let mut msg = Vec::new();
+    // 0 ok, 1 corrupt (verify), 2 read errors; anything else: the command itself failed.
+    if ![0, 2].contains(&scan) {
+        msg.push(format!("scan failed; run: plimsoll scan {}", path.display()));
+    }
+    if ![0, 1, 2].contains(&verify) {
+        msg.push(format!("verify failed; run: plimsoll verify {}", path.display()));
+    }
     if verify == 1 {
         msg.push(format!("CORRUPT files found; run: plimsoll verify {}", path.display()));
     }
