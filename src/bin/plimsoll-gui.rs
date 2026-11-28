@@ -36,6 +36,7 @@ slint::slint! {
         in property <string> status;
         in property <string> version;
         in property <bool> busy;
+        in property <string> busy-note;  // non-empty: modal "please wait" while busy; run() clears it when done
         in property <[string]> volume-names;      // for the combo boxes; index 0 = "All volumes"
 
         // Volumes
@@ -203,6 +204,28 @@ slint::slint! {
             }
         }
 
+        if root.busy && root.busy-note != "": Rectangle {
+            x: 0; y: 0; width: root.width; height: root.height;
+            background: #000000a0;
+            TouchArea { }  // block clicks until the task ends
+            Rectangle {
+                width: min(440px, parent.width - 32px);
+                height: note.preferred-height;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: Palette.background;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: Palette.border;
+                note := VerticalBox {
+                    padding: 20px;
+                    spacing: 12px;
+                    Text { text: root.busy-note; wrap: word-wrap; font-size: 15px; }
+                    Text { text: root.status; color: #888; overflow: elide; }
+                }
+            }
+        }
+
         if root.tour-step >= 0: Rectangle {
             x: 0; y: 0; width: root.width; height: root.height;
             background: #000000a0;
@@ -333,6 +356,7 @@ fn main() -> Result<()> {
                     let _ = handle.upgrade_in_event_loop(move |ui| {
                         if done {
                             ui.set_busy(false);
+                            ui.set_busy_note("".into());
                             ui.invoke_refresh();
                         }
                         ui.set_status(status.into());
@@ -483,7 +507,7 @@ fn main() -> Result<()> {
         }
     });
     ui.on_forget({
-        let (ui, st, ledger) = (ui.as_weak(), st.clone(), ledger.clone());
+        let (ui, st, ledger, run) = (ui.as_weak(), st.clone(), ledger.clone(), run.clone());
         move |row| {
             let Some((id, label)) = st.borrow().vols.get(row as usize).map(|v| (v.id, v.label.clone())) else { return };
             let yes = rfd::MessageDialog::new()
@@ -499,13 +523,15 @@ fn main() -> Result<()> {
             if yes != rfd::MessageDialogResult::Yes {
                 return;
             }
-            let r = ledger().and_then(|mut db| store::forget(&mut db, id));
+            // By UUID: labels needn't be unique. Run by the CLI in the background so the
+            // window stays responsive (big volumes take a while to delete).
+            let uuid = ledger().and_then(|db| Ok(db.query_row("SELECT uuid FROM volume WHERE id = ?1", [id], |r| r.get::<_, String>(0))?));
             let ui = ui.unwrap();
-            match r {
-                Ok(files) => {
+            match uuid {
+                Ok(uuid) => {
                     ui.set_vol_row(-1);
-                    ui.invoke_refresh();
-                    ui.set_status(format!("forgot {label} ({files} files)").into());
+                    ui.set_busy_note(format!("Forgetting \"{label}\"…\n\nThis can take a while for large volumes.").into());
+                    run(vec!["forget".into(), uuid]);
                 }
                 Err(e) => ui.set_status(format!("{e:#}").into()),
             }
