@@ -1,25 +1,55 @@
+<div align="center">
+
+<img src="data/io.github.fagostini.Plimsoll.svg" alt="Plimsoll icon" width="112">
+
 # Plimsoll
 
-**Know where every copy of every file is.** Plimsoll keeps an offline ledger of every file on
-every drive you own (external disks, phones, NAS shares, cloud remotes), keyed by content
-(BLAKE3). It answers:
+**Know where every copy of every file is.**
 
-- *Where are the copies of this file?* Even with the drives unplugged.
-- *Which files exist only once?* Copy policies per folder ("photos: 3 copies, 2 places").
-- *Can I wipe this old drive?* Only "yes" if every file keeps its required copies elsewhere, recently verified.
-- *Has anything rotted?* Re-reads files on a time budget and names a good copy to restore from.
+[![Release](https://img.shields.io/github/v/release/fagostini/plimsoll?include_prereleases&sort=semver)](https://github.com/fagostini/plimsoll/releases)
+[![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
+![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange)
 
-Plimsoll is read-only: it never changes, moves or deletes your files. It audits copies;
-restic, Borg, rsync and Syncthing make them.
+<img src="data/screenshots/retire.png" alt="Retire check: Safe to wipe" width="720">
 
-![Retire check](data/screenshots/retire.png)
+</div>
+
+Plimsoll keeps an offline ledger of every file on every drive you own (external disks, phones,
+NAS shares, cloud remotes), keyed by content (BLAKE3). It answers:
+
+| Question | How |
+|---|---|
+| 📍 *Where are the copies of this file?* | Even with the drives unplugged. |
+| ⚠️ *Which files exist only once?* | Copy policies per folder ("photos: 3 copies, 2 places"). |
+| 🧹 *Can I wipe this old drive?* | Only "yes" if every file keeps its required copies elsewhere, recently verified. |
+| 🩺 *Has anything rotted?* | Re-reads files on a time budget and names a good copy to restore from. |
+
+> [!NOTE]
+> Plimsoll is **read-only**: it never changes, moves or deletes your files. It audits copies;
+> restic, Borg, rsync and Syncthing make them.
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="data/screenshots/volumes.png" alt="Volumes tab"><br><sub><b>Volumes</b>: every catalogued drive, where it lives, when it was last scanned.</sub></td>
+    <td width="50%"><img src="data/screenshots/browse.png" alt="Browse tab"><br><sub><b>Browse</b>: navigate any drive offline and see every copy of a file.</sub></td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="data/screenshots/at-risk.png" alt="At risk tab"><br><sub><b>At risk</b>: folders below their copy policy, largest first.</sub></td>
+    <td width="50%"><img src="data/screenshots/retire.png" alt="Retire tab"><br><sub><b>Retire</b>: a drive is safe to wipe only if nothing would be lost.</sub></td>
+  </tr>
+</table>
 
 ## Install
 
-- **Debian/Ubuntu/Mint**: `plimsoll_*.deb` from [Releases](https://github.com/fagostini/plimsoll/releases).
-- **Flatpak**: `io.github.fagostini.Plimsoll.flatpak` from Releases, then `flatpak install ./io.github.fagostini.Plimsoll.flatpak`.
-- **Static CLI** (any Linux, incl. NAS): `plimsoll-x86_64-linux-musl` / `plimsoll-aarch64-linux-musl` from Releases.
-- **From source**: `cargo install --path .` (CLI only) or `cargo install --path . --features gui` (CLI + `plimsoll-gui`).
+| Platform | Get it |
+|---|---|
+| **Debian / Ubuntu / Mint** | `plimsoll_*.deb` from [Releases](https://github.com/fagostini/plimsoll/releases) |
+| **Flatpak** | `io.github.fagostini.Plimsoll.flatpak` from Releases, then `flatpak install ./io.github.fagostini.Plimsoll.flatpak` |
+| **Static CLI** (any Linux, incl. NAS) | `plimsoll-x86_64-linux-musl` / `plimsoll-aarch64-linux-musl` from Releases |
+| **From source** | `cargo install --path .` (CLI only) or `cargo install --path . --features gui` (CLI + `plimsoll-gui`) |
 
 ## Use
 
@@ -42,7 +72,9 @@ plimsoll watch                                       # on plug-in, ask, then res
 
 The desktop app (`plimsoll-gui`) covers the same flows.
 
-**Copy policy**: `~/.config/plimsoll/policy.toml` (default: 2 copies everywhere).
+### Copy policy
+
+`~/.config/plimsoll/policy.toml` (default: 2 copies everywhere).
 
 ```toml
 [default]
@@ -61,9 +93,14 @@ copies = 0
 A copy is counted once per physical disk: hardlinks, duplicates and other partitions of the
 same disk don't add safety.
 
-**Scan on plug-in**: `systemctl --user enable --now plimsoll` (installed by the .deb). Each plugged-in drive gets a notification; nothing is scanned unless you click it.
+### Scan on plug-in
 
-**NAS**: run the static binary on the NAS and import its ledger; see [contrib/nas-agent.md](contrib/nas-agent.md).
+`systemctl --user enable --now plimsoll` (installed by the .deb). Each plugged-in drive gets a
+notification; nothing is scanned unless you click it.
+
+### NAS
+
+Run the static binary on the NAS and import its ledger; see [contrib/nas-agent.md](contrib/nas-agent.md).
 
 ## Status
 
