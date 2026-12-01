@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 pub const SCHEMA: &str = "
 CREATE TABLE device (
@@ -52,6 +52,12 @@ CREATE TABLE file (
 CREATE INDEX file_hash ON file(hash, state, volume_id); -- covering: copy counts never touch the table
 CREATE INDEX file_size ON file(size);
 CREATE INDEX file_sha1 ON file(sha1);
+CREATE TABLE tag (                -- by content, so a tag follows every copy and outlives them
+  name TEXT NOT NULL COLLATE NOCASE,
+  hash BLOB NOT NULL,             -- blake3
+  seen TEXT NOT NULL,             -- VOLUME:/path when tagged, to name it if every copy is lost
+  PRIMARY KEY (name, hash)
+) WITHOUT ROWID;
 ";
 
 /// v1 → v2: SHA-1 next to BLAKE3, to match cloud copies by their provider hash.
@@ -60,6 +66,8 @@ const V2: &str = "ALTER TABLE file ADD COLUMN sha1 BLOB; CREATE INDEX file_sha1 
 const V3: &str = "ALTER TABLE volume ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0; ALTER TABLE scan ADD COLUMN root TEXT;";
 /// v3 → v4: covering hash index, so Browse can count copies of a whole volume quickly.
 const V4: &str = "DROP INDEX file_hash; CREATE INDEX file_hash ON file(hash, state, volume_id);";
+/// v4 → v5: tags, stored by content hash.
+const V5: &str = "CREATE TABLE tag (name TEXT NOT NULL COLLATE NOCASE, hash BLOB NOT NULL, seen TEXT NOT NULL, PRIMARY KEY (name, hash)) WITHOUT ROWID;";
 
 /// Where to rescan a volume: its last full scan's path, else its last scan's, else its mount point.
 pub const RESCAN_ROOT: &str = "coalesce((SELECT root FROM scan s WHERE s.volume_id = v.id AND s.root IS NOT NULL
@@ -118,7 +126,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     match v {
         0 => db.execute_batch(&format!("{SCHEMA} PRAGMA user_version={SCHEMA_VERSION};"))?,
         1..SCHEMA_VERSION => {
-            let steps = [V2, V3, V4][v as usize - 1..].concat();
+            let steps = [V2, V3, V4, V5][v as usize - 1..].concat();
             db.execute_batch(&format!("{steps} PRAGMA user_version={SCHEMA_VERSION};"))?;
             if v < 2 {
                 eprintln!("note: ledger upgraded; the next scan of each volume re-reads files once to add SHA-1");

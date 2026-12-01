@@ -6,6 +6,7 @@ pub mod query;
 pub mod retire;
 pub mod scan;
 pub mod store;
+pub mod tags;
 pub mod verify;
 pub mod volume;
 pub mod watch;

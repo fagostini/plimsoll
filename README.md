@@ -63,6 +63,8 @@ plimsoll find 'IMG_2014*.CR2'                        # works with drives unplugg
 plimsoll ls Archive2:/Photos/2014
 plimsoll copies ~/Pictures/wedding.jpg               # exit 1 if below policy
 plimsoll location Archive2 offsite
+plimsoll tag taxes Laptop:/Documents/Taxes            # tag by content: follows every copy, on any drive
+plimsoll tags taxes                                  # every copy; flags tagged files with no copy left
 plimsoll at-risk --min-size 1M                       # files below policy, largest folders first
 plimsoll retire Archive1                             # exit 0 only if safe to wipe
 plimsoll verify /media/me/Archive2 --budget 2h       # catch silent corruption
@@ -90,7 +92,7 @@ run one job at a time.
 | Code | Meaning |
 |---|---|
 | 0 | Done; nothing wrong |
-| 1 | A negative answer: corrupt files (`verify`), below policy (`copies`, `at-risk`), not safe to wipe (`retire`), no match (`find`) |
+| 1 | A negative answer: corrupt files (`verify`), below policy (`copies`, `at-risk`), not safe to wipe (`retire`), no match (`find`, `tags NAME`) |
 | 2 | Done, but some files couldn't be read (`scan`, `verify`); also bad command-line arguments |
 | 3 | The command failed (see the error message) |
 

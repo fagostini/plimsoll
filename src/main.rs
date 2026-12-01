@@ -1,4 +1,4 @@
-use plimsoll::{accounting, cloud, query, retire, scan, store, verify, volume, watch};
+use plimsoll::{accounting, cloud, query, retire, scan, store, tags, verify, volume, watch};
 
 use anyhow::{Context, Result};
 use query::human;
@@ -101,6 +101,21 @@ enum Cmd {
         #[arg(long)]
         files: bool,
     },
+    /// Tag files by content: VOLUME:/path to a file or folder (repeatable). The tag follows every
+    /// copy, on any drive, and outlives them all
+    Tag {
+        name: String,
+        #[arg(required = true)]
+        locations: Vec<String>,
+    },
+    /// Remove a tag from files (VOLUME:/path to a file or folder, repeatable), on every copy
+    Untag {
+        name: String,
+        #[arg(required = true)]
+        locations: Vec<String>,
+    },
+    /// List tags, or every copy of the files with one tag. Exit 1 if that tag has no files
+    Tags { name: Option<String> },
     /// Show or set where a volume's disk is kept (e.g. home, offsite); "" clears it
     Location { volume: String, name: Option<String> },
     /// Remove a volume and its catalogued files from the ledger (scanned by mistake, or wiped).
@@ -175,6 +190,28 @@ fn run() -> Result<()> {
             let db = ledger()?;
             let (id, _, dir) = query::resolve_location(&db, &location)?;
             query::ls(&db, id, &dir, &mut out)?;
+        }
+        Cmd::Tag { ref name, ref locations } | Cmd::Untag { ref name, ref locations } => {
+            let add = matches!(cli.cmd, Cmd::Tag { .. });
+            let mut db = ledger()?;
+            let (mut hashes, mut unhashed) = (Vec::new(), 0);
+            for loc in locations {
+                let (id, _, path) = query::resolve_location(&db, loc)?;
+                let (h, u) = tags::hashes_at(&db, id, &path).with_context(|| loc.clone())?;
+                hashes.extend(h);
+                unhashed += u;
+            }
+            let n = tags::set(&mut db, name, &hashes, add)?;
+            writeln!(out, "{} {n} file(s)", if add { "tagged" } else { "untagged" })?;
+            if unhashed > 0 {
+                eprintln!("note: {unhashed} file(s) not hashed yet (cloud-only or scan unfinished) were skipped");
+            }
+        }
+        Cmd::Tags { name: None } => tags::list(&ledger()?, &mut out)?,
+        Cmd::Tags { name: Some(name) } => {
+            if !tags::show(&ledger()?, &name, &mut out)? {
+                std::process::exit(1);
+            }
         }
         Cmd::Export { volume } => {
             let db = ledger()?;
