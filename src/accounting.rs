@@ -313,6 +313,105 @@ pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) 
     Ok((c, verdict == "meets policy"))
 }
 
+/// Where whole copies of a folder live: another folder (any volume, any name) holding every
+/// file of this one, same content at the same relative path. Extra files there don't matter.
+/// Returns (whole-folder copies, places). Empty files are skipped: they can't be lost.
+pub fn folder_copies(db: &Connection, policy: &Policy, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<(u32, u32)> {
+    let (lo, hi) = if dir.is_empty() { (Vec::new(), vec![0xff]) } else { ([dir, b"/"].concat(), [dir, b"0"].concat()) };
+    let mut st = db.prepare(
+        "SELECT path, hash FROM file WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state = 'ok' AND size > 0",
+    )?;
+    type Member = (Vec<u8>, Option<Vec<u8>>); // (path, hash)
+    let members: Vec<Member> = st.query_map(params![vol, lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    if members.is_empty() {
+        writeln!(w, "No files to copy in this folder.")?;
+        return Ok((0, 0));
+    }
+    // ponytail: one indexed query per file; fine for ~10^5 files, batch by hash if folders get bigger
+    let mut others = db.prepare_cached(
+        "SELECT f.volume_id, v.label, f.path, d.id, coalesce(d.location, ''), d.serial
+         FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
+         WHERE f.hash = ?1 AND f.state = 'ok'",
+    )?;
+    type Place = (String, i64, String, String, u64); // (label, device, location, serial, matched files)
+    let mut found: BTreeMap<(i64, Vec<u8>), Place> = BTreeMap::new(); // by (volume, prefix)
+    let (mut fewest, mut unhashed, mut below) = ((u32::MAX, u32::MAX), 0u64, 0u64);
+    for (path, hash) in &members {
+        let rel = &path[lo.len()..];
+        let Some(hash) = hash else {
+            unhashed += 1;
+            fewest = (fewest.0.min(1), fewest.1.min(1));
+            let req = policy.require(path);
+            below += (req.copies > 1 || req.locations > 1) as u64;
+            continue;
+        };
+        let (mut devs, mut locs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+        for r in others.query_map([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))? {
+            let (v, label, p, dev, loc, serial): (i64, String, Vec<u8>, i64, String, String) = r?;
+            devs.insert(dev);
+            if !loc.is_empty() {
+                locs.insert(loc.clone());
+            }
+            // Same relative path under some prefix: "<prefix>/<rel>", or just "<rel>" at a volume root.
+            let prefix = if p == rel {
+                Vec::new()
+            } else if p.len() > rel.len() && p.ends_with(rel) && p[p.len() - rel.len() - 1] == b'/' {
+                p[..p.len() - rel.len() - 1].to_vec()
+            } else {
+                continue;
+            };
+            found.entry((v, prefix)).or_insert((label, dev, loc, serial, 0)).4 += 1;
+        }
+        let (c, l) = (devs.len() as u32, (locs.len() as u32).max(1));
+        fewest = (fewest.0.min(c), fewest.1.min(l));
+        let req = policy.require(path);
+        below += (c < req.copies || l < req.locations) as u64;
+    }
+
+    let n = members.len() as u64;
+    let me = (vol, dir.to_vec());
+    let mut list: Vec<_> = found.into_iter().collect();
+    // This folder first, then whole copies, then the most complete partial ones.
+    list.sort_by_key(|(k, x)| (*k != me, std::cmp::Reverse(x.4), x.0.clone()));
+    let mut out = vec![["WHERE", "FILES", "LOCATION", "DEVICE"].map(String::from)];
+    let (mut devs, mut locs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let mut partial = 0;
+    for ((_, prefix), (label, dev, loc, serial, m)) in &list {
+        if *m == n {
+            devs.insert(*dev);
+            if !loc.is_empty() {
+                locs.insert(loc.clone());
+            }
+        } else {
+            partial += 1;
+            if partial > 10 {
+                continue;
+            }
+        }
+        let files = if *m == n { "all".to_string() } else { format!("{m} of {n}") };
+        let loc = if loc.is_empty() { "-".to_string() } else { loc.clone() };
+        out.push([format!("{label}:/{}", lossy(prefix)), files, loc, serial.clone()]);
+    }
+    crate::query::table(w, out.iter(), &[1])?;
+    if partial > 10 {
+        writeln!(w, "… and {} more partial copies", partial - 10)?;
+    }
+    // Unhashed files can't be matched anywhere, not even here.
+    let c = devs.len() as u32;
+    let l = if c == 0 { 0 } else { (locs.len() as u32).max(1) };
+    writeln!(w, "\nWhole folder: {c} copies, {l} locations (same files at the same paths)")?;
+    writeln!(w, "File by file: every file has at least {} copies in {} locations", fewest.0, fewest.1)?;
+    if below > 0 {
+        writeln!(w, "{below} of {n} files are BELOW POLICY (see At risk)")?;
+    } else {
+        writeln!(w, "Every file meets policy")?;
+    }
+    if unhashed > 0 {
+        writeln!(w, "{unhashed} files are not hashed yet; rescan to match them")?;
+    }
+    Ok((c, l))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +548,35 @@ mod tests {
         let (_, s) = report(&db, "", all_files());
         assert!(s.contains("A1:/Photos/raw.cr2  (corrupt)") && s.contains("B:/Photos/raw.cr2  (corrupt)"), "{s}");
         assert!(s.contains("0/2"), "{s}");
+    }
+
+    #[test]
+    fn folder_copies_match_whole_trees() {
+        let db = ledger();
+        let p = Policy::parse("").unwrap();
+        let run = |vol, dir: &[u8]| {
+            let mut out = Vec::new();
+            let r = folder_copies(&db, &p, vol, dir, &mut out).unwrap();
+            (r, String::from_utf8(out).unwrap())
+        };
+        // A1:/Photos = wedding + raw; B:/Backup has only wedding (raw on B is corrupt).
+        let ((c, _), s) = run(1, b"Photos");
+        assert_eq!(c, 1, "{s}");
+        assert!(s.lines().any(|l| l.starts_with("B:/Backup") && l.contains("1 of 2")), "{s}");
+        assert!(s.contains("BELOW POLICY"), "{s}");
+        // Copy raw into B:/Backup too: now a whole second copy on another disk.
+        db.execute(
+            "INSERT INTO file(volume_id, path, size, mtime_ns, hash, seen_at) VALUES (3, ?1, 900, 0, ?2, 1)",
+            params![b"Backup/raw.cr2".as_slice(), vec![4u8; 32]],
+        )
+        .unwrap();
+        let ((c, l), s) = run(1, b"Photos");
+        assert_eq!((c, l), (2, 1), "{s}");
+        assert!(s.lines().any(|l| l.starts_with("B:/Backup") && l.contains("all")), "{s}");
+        assert!(s.contains("Every file meets policy"), "{s}");
+        // Docs: tax.pdf + its hardlink on one disk, no whole copy elsewhere (A2:/Old has tax.pdf only).
+        let ((c, _), s) = run(1, b"Docs");
+        assert_eq!(c, 1, "{s}");
     }
 
     #[test]

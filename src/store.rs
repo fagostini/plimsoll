@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 pub const SCHEMA: &str = "
 CREATE TABLE device (
@@ -49,7 +49,7 @@ CREATE TABLE file (
   state TEXT NOT NULL DEFAULT 'ok' CHECK (state IN ('ok', 'gone', 'corrupt')),
   UNIQUE (volume_id, path)
 );
-CREATE INDEX file_hash ON file(hash);
+CREATE INDEX file_hash ON file(hash, state, volume_id); -- covering: copy counts never touch the table
 CREATE INDEX file_size ON file(size);
 CREATE INDEX file_sha1 ON file(sha1);
 ";
@@ -58,6 +58,8 @@ CREATE INDEX file_sha1 ON file(sha1);
 const V2: &str = "ALTER TABLE file ADD COLUMN sha1 BLOB; CREATE INDEX file_sha1 ON file(sha1);";
 /// v2 → v3: per-volume choice to catalog hidden files (default: no); scanned path per scan.
 const V3: &str = "ALTER TABLE volume ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0; ALTER TABLE scan ADD COLUMN root TEXT;";
+/// v3 → v4: covering hash index, so Browse can count copies of a whole volume quickly.
+const V4: &str = "DROP INDEX file_hash; CREATE INDEX file_hash ON file(hash, state, volume_id);";
 
 /// Where to rescan a volume: its last full scan's path, else its last scan's, else its mount point.
 pub const RESCAN_ROOT: &str = "coalesce((SELECT root FROM scan s WHERE s.volume_id = v.id AND s.root IS NOT NULL
@@ -116,12 +118,14 @@ pub fn open(path: &Path) -> Result<Connection> {
     match v {
         0 => db.execute_batch(&format!("{SCHEMA} PRAGMA user_version={SCHEMA_VERSION};"))?,
         1..SCHEMA_VERSION => {
-            let steps = [V2, V3][v as usize - 1..].concat();
+            let steps = [V2, V3, V4][v as usize - 1..].concat();
             db.execute_batch(&format!("{steps} PRAGMA user_version={SCHEMA_VERSION};"))?;
             if v < 2 {
                 eprintln!("note: ledger upgraded; the next scan of each volume re-reads files once to add SHA-1");
             }
-            eprintln!("note: hidden files are now skipped; the next scan marks them gone. Keep them with scan --hidden");
+            if v < 3 {
+                eprintln!("note: hidden files are now skipped; the next scan marks them gone. Keep them with scan --hidden");
+            }
         }
         SCHEMA_VERSION => {}
         _ => {

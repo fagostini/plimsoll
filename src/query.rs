@@ -225,11 +225,14 @@ pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()
         return Ok(());
     }
 
-    table(w, ls_rows(db, vol, dir)?.iter(), &[1])
+    table(w, ls_rows(db, vol, dir, |_, _| true)?.iter(), &[1, 3, 4])
 }
 
-/// Children of a catalogued directory: [name (dirs end in '/'), size, "N files", mtime].
-pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8]) -> Result<Vec<[String; 4]>> {
+/// Children of a catalogued directory: [name (dirs end in '/'), size, "N files", copies, places, mtime].
+/// Copies and places count like `at-risk` does (distinct disks; unhashed = 1). A folder shows the
+/// fewest among its files. `keep(copies, places)` filters files; a folder is listed if any file
+/// inside it is kept, and counts only those.
+pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8], keep: impl Fn(u32, u32) -> bool) -> Result<Vec<[String; 6]>> {
     // Children: a blob range [dir/, dir0) uses the (volume_id, path) index. '0' is '/' + 1.
     let (lo, hi) = if dir.is_empty() {
         (Vec::new(), vec![0xff; 1])
@@ -237,37 +240,54 @@ pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8]) -> Result<Vec<[String; 4]>
         ([dir, b"/"].concat(), [dir, b"0"].concat())
     };
     let mut st = db.prepare(
-        "SELECT path, size, datetime(mtime_ns / 1000000000, 'unixepoch', 'localtime') FROM file
-         WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'",
+        "WITH sub AS (SELECT path, size, mtime_ns, hash FROM file
+                      WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'),
+         c AS (SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
+                      max(count(DISTINCT nullif(d.location, '')), 1) AS locs
+               FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
+               WHERE f.state = 'ok' AND f.hash IN (SELECT hash FROM sub) GROUP BY f.hash)
+         SELECT sub.path, sub.size, datetime(sub.mtime_ns / 1000000000, 'unixepoch', 'localtime'),
+                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.copies, 0) END,
+                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.locs, 0) END
+         FROM sub LEFT JOIN c ON c.hash = sub.hash",
     )?;
     let mut rows = st.query(params![vol, lo, hi])?;
-    let mut dirs: BTreeMap<Vec<u8>, (u64, u64)> = BTreeMap::new();
-    let mut files: BTreeMap<Vec<u8>, (u64, String)> = BTreeMap::new();
+    // dirs: (files, bytes, fewest copies, fewest places)
+    let mut dirs: BTreeMap<Vec<u8>, (u64, u64, u32, u32)> = BTreeMap::new();
+    let mut files: BTreeMap<Vec<u8>, (u64, String, u32, u32)> = BTreeMap::new();
+    let mut any = false;
     while let Some(r) = rows.next()? {
+        any = true;
+        let (copies, places): (u32, u32) = (r.get(3)?, r.get(4)?);
+        if !keep(copies, places) {
+            continue;
+        }
         let path: Vec<u8> = r.get(0)?;
         let size = r.get::<_, i64>(1)? as u64;
         let rest = &path[lo.len()..];
         match rest.iter().position(|&c| c == b'/') {
             Some(i) => {
-                let d = dirs.entry(rest[..i].to_vec()).or_default();
+                let d = dirs.entry(rest[..i].to_vec()).or_insert((0, 0, u32::MAX, u32::MAX));
                 d.0 += 1;
                 d.1 += size;
+                d.2 = d.2.min(copies);
+                d.3 = d.3.min(places);
             }
             None => {
-                files.insert(rest.to_vec(), (size, r.get(2)?));
+                files.insert(rest.to_vec(), (size, r.get(2)?, copies, places));
             }
         }
     }
-    if dirs.is_empty() && files.is_empty() {
+    if !any {
         bail!("nothing catalogued at that path");
     }
-    let mut out: Vec<[String; 4]> = Vec::new();
-    for (name, (count, size)) in dirs {
+    let mut out: Vec<[String; 6]> = Vec::new();
+    for (name, (count, size, c, l)) in dirs {
         let noun = if count == 1 { "file" } else { "files" };
-        out.push([format!("{}/", lossy(&name)), human(size), format!("{count} {noun}"), String::new()]);
+        out.push([format!("{}/", lossy(&name)), human(size), format!("{count} {noun}"), c.to_string(), l.to_string(), String::new()]);
     }
-    for (name, (size, mtime)) in files {
-        out.push([lossy(&name), human(size), String::new(), mtime]);
+    for (name, (size, mtime, c, l)) in files {
+        out.push([lossy(&name), human(size), String::new(), c.to_string(), l.to_string(), mtime]);
     }
     Ok(out)
 }
@@ -392,6 +412,10 @@ mod tests {
         assert_eq!(out(|w| ls(&db, 1, b"Photos/2014", w)).lines().count(), 2);
         assert!(out(|w| ls(&db, 1, b"top.txt", w)).starts_with("top.txt"));
         assert!(ls(&db, 1, b"nope", &mut Vec::new()).is_err());
+        // One disk only: every file has 1 copy; a folder survives the filter if any file inside does.
+        assert_eq!(ls_rows(&db, 1, b"", |c, _| c == 1).unwrap().len(), 3);
+        assert!(ls_rows(&db, 1, b"", |c, _| c >= 2).unwrap().is_empty());
+        assert_eq!(ls_rows(&db, 1, b"", |_, _| true).unwrap()[1][3], "1", "folder shows fewest copies");
     }
 
     #[test]

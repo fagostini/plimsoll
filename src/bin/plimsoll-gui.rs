@@ -69,6 +69,9 @@ slint::slint! {
         callback open(int);
         callback find(string);
         callback entry-selected(int);
+        in-out property <int> copies-filter;  // 0 = any, then 0, 1, 2, 3, 4+ copies
+        in-out property <int> places-filter;  // 0 = any, then 1, 2, 3+ places
+        callback filter-changed();
 
         // At risk
         in-out property <int> risk-volume: 0;
@@ -153,16 +156,18 @@ slint::slint! {
                             LineEdit { placeholder-text: "VOLUME:/path"; text <=> root.where; accepted(s) => { root.go(s); } }
                             LineEdit { placeholder-text: "Find: *.jpg, IMG_2014*, Photos/**/*.cr2"; text <=> root.pattern; accepted(s) => { root.find(s); } width: 320px; }
                             Button { text: "Find"; clicked => { root.find(root.pattern); } }
+                            ComboBox { model: ["Any copies", "0 copies", "1 copy", "2 copies", "3 copies", "4+ copies"]; current-index <=> root.copies-filter; selected => { root.filter-changed(); } }
+                            ComboBox { model: ["Any places", "1 place", "2 places", "3+ places"]; current-index <=> root.places-filter; selected => { root.filter-changed(); } }
                         }
                         StandardTableView {
                             vertical-stretch: 2;
-                            columns: [{ title: "Name", min-width: 420px }, { title: "Size" }, { title: "Files" }, { title: "Modified", min-width: 160px }];
+                            columns: [{ title: "Name", min-width: 420px }, { title: "Size" }, { title: "Files" }, { title: "Copies" }, { title: "Places" }, { title: "Modified", min-width: 160px }];
                             rows: root.entries;
                             current-row <=> root.entry-row;
                             current-row-changed(i) => { root.entry-selected(i); }
                             row-pointer-event(i, e, p) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.open(i); } }
                         }
-                        Text { text: "Double-click a folder to open it; select a file to see its copies."; color: #888; }
+                        Text { text: "Double-click a folder to open it; select a file or folder to see its copies. A folder shows the fewest copies among its files."; color: #888; }
                         Report { text: root.details; vertical-stretch: 1; }
                     }
                 }
@@ -562,7 +567,13 @@ fn main() -> Result<()> {
             let ui = ui.unwrap();
             let r = ledger().and_then(|db| {
                 let (id, label, dir) = query::resolve_location(&db, loc)?;
-                let entries = query::ls_rows(&db, id, &dir)?;
+                // Combo index 0 = any; then counts from `first`, and the last one means "or more".
+                let pick = |i: i32, first: u32, last: u32, n: u32| {
+                    let want = first + i.max(1) as u32 - 1;
+                    i == 0 || if want == last { n >= last } else { n == want }
+                };
+                let (cf, pf) = (ui.get_copies_filter(), ui.get_places_filter());
+                let entries = query::ls_rows(&db, id, &dir, |c, l| pick(cf, 0, 4, c) && pick(pf, 1, 3, l))?;
                 Ok((id, label, dir, entries))
             });
             match r {
@@ -587,6 +598,13 @@ fn main() -> Result<()> {
     ui.on_go({
         let show_dir = show_dir.clone();
         move |loc| show_dir(&loc)
+    });
+    ui.on_filter_changed({
+        let (st, show_dir) = (st.clone(), show_dir.clone());
+        move || {
+            let Some((_, label, dir)) = st.borrow().at.clone() else { return };
+            show_dir(&format!("{label}:/{}", query::lossy(&dir)));
+        }
     });
     ui.on_up({
         let (st, show_dir) = (st.clone(), show_dir.clone());
@@ -631,20 +649,41 @@ fn main() -> Result<()> {
     });
     ui.on_entry_selected({
         let (ui, target, ledger, policy) = (ui.as_weak(), target.clone(), ledger.clone(), policy.clone());
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         move |row| {
+            use std::sync::atomic::Ordering::SeqCst;
             let Some((loc, is_dir)) = target(row) else { return };
+            let gen_now = generation.fetch_add(1, SeqCst) + 1;
             if is_dir {
-                return ui.unwrap().set_details("".into());
+                // Big folders take seconds (every copy of every file is looked up): keep the window live.
+                ui.unwrap().set_details(format!("{loc}/\n\nLooking for copies of this folder…").into());
+                let (ui, ledger, policy, generation) = (ui.clone(), ledger.clone(), policy.clone(), generation.clone());
+                std::thread::spawn(move || {
+                    let report = text(|w| {
+                        let db = ledger()?;
+                        let (id, _, path) = query::resolve_location(&db, &loc)?;
+                        use std::io::Write;
+                        writeln!(w, "{loc}/\n")?;
+                        accounting::folder_copies(&db, &policy()?, id, &path, w)?;
+                        Ok(())
+                    });
+                    let _ = ui.upgrade_in_event_loop(move |ui| {
+                        if generation.load(SeqCst) == gen_now {
+                            ui.set_details(report.into());
+                        }
+                    });
+                });
+                return;
             }
             let report = text(|w| {
                 let db = ledger()?;
                 let (id, _, path) = query::resolve_location(&db, &loc)?;
+                use std::io::Write;
                 let hash: Option<Vec<u8>> = db
                     .query_row("SELECT hash FROM file WHERE volume_id = ?1 AND path = ?2", params![id, path], |r| r.get(0))
                     .optional()?
                     .flatten();
                 let hash = hash.context("not hashed yet; rescan its volume")?;
-                use std::io::Write;
                 writeln!(w, "{loc}\n")?;
                 accounting::copies(&db, &policy()?, &hash, w)?;
                 Ok(())
@@ -664,7 +703,7 @@ fn main() -> Result<()> {
                     s.names = found.iter().map(|r| r[0].clone()).collect();
                     let more = if found.len() == LIMIT { " (first 5000)" } else { "" };
                     ui.set_status(format!("{} matches{more}", found.len()).into());
-                    ui.set_entries(rows(found.into_iter().map(|[a, b, c]| [a, b, String::new(), c])));
+                    ui.set_entries(rows(found.into_iter().map(|[a, b, c]| [a, b, String::new(), String::new(), String::new(), c])));
                     ui.set_entry_row(-1);
                     ui.set_details("".into());
                 }
