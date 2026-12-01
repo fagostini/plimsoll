@@ -31,11 +31,22 @@
   </provides>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/fagostini/plimsoll/v0.1.0/data/screenshots/retire.png</image>
+      <image>https://raw.githubusercontent.com/fagostini/plimsoll/v0.2.0/data/screenshots/retire.png</image>
       <caption>Checking whether a drive can be wiped</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.2.0" date="2026-12-01">
+      <description>
+        <p>Tags and making extra copies.</p>
+        <ul>
+          <li>Tags stored by content: a tag follows every copy of a file, on any drive</li>
+          <li>Copy files below the copy policy to another drive, checked and catalogued (copy-at-risk, and the At risk tab)</li>
+          <li>Browse shows how many copies each folder's files have</li>
+          <li>The ledger is upgraded automatically; version 0.1.0 can't open it afterwards</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-11-26">
       <description><p>First release: CLI, desktop app, phones over USB, rclone cloud remotes, NAS agent.</p></description>
     </release>
