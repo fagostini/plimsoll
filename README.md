@@ -66,6 +66,7 @@ plimsoll location Archive2 offsite
 plimsoll tag taxes Laptop:/Documents/Taxes            # tag by content: follows every copy, on any drive
 plimsoll tags taxes                                  # every copy; flags tagged files with no copy left
 plimsoll at-risk --min-size 1M                       # files below policy, largest folders first
+plimsoll copy-at-risk /media/me/Backup/rescued      # copy them from plugged-in drives, checked and catalogued (asks first)
 plimsoll retire Archive1                             # exit 0 only if safe to wipe
 plimsoll verify /media/me/Archive2 --budget 2h       # catch silent corruption
 plimsoll export Archive2 > archive2.csv
@@ -93,7 +94,7 @@ run one job at a time.
 |---|---|
 | 0 | Done; nothing wrong |
 | 1 | A negative answer: corrupt files (`verify`), below policy (`copies`, `at-risk`), not safe to wipe (`retire`), no match (`find`, `tags NAME`) |
-| 2 | Done, but some files couldn't be read (`scan`, `verify`); also bad command-line arguments |
+| 2 | Done, but some files couldn't be read (`scan`, `verify`) or copied (`copy-at-risk`); also bad command-line arguments |
 | 3 | The command failed (see the error message) |
 
 ### Copy policy

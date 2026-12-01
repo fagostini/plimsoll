@@ -1,4 +1,4 @@
-use plimsoll::{accounting, cloud, query, retire, scan, store, tags, verify, volume, watch};
+use plimsoll::{accounting, cloud, copy, query, retire, scan, store, tags, verify, volume, watch};
 
 use anyhow::{Context, Result};
 use query::human;
@@ -101,6 +101,22 @@ enum Cmd {
         #[arg(long)]
         files: bool,
     },
+    /// Make another copy: copy files below policy from plugged-in drives into DEST/LABEL/path,
+    /// checking each against the ledger, then scan DEST so the copies count. Never overwrites.
+    /// Asks first. Exit 2 if some files couldn't be copied
+    CopyAtRisk {
+        /// Folder on another disk (created if missing)
+        dest: PathBuf,
+        /// Ignore files smaller than this (e.g. 500K, 1M, 2G)
+        #[arg(long, default_value = "1")]
+        min_size: String,
+        /// Only list what would be copied
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't ask for confirmation
+        #[arg(long, short)]
+        yes: bool,
+    },
     /// Tag files by content: VOLUME:/path to a file or folder (repeatable). The tag follows every
     /// copy, on any drive, and outlives them all
     Tag {
@@ -190,6 +206,89 @@ fn run() -> Result<()> {
             let db = ledger()?;
             let (id, _, dir) = query::resolve_location(&db, &location)?;
             query::ls(&db, id, &dir, &mut out)?;
+        }
+        Cmd::CopyAtRisk { dest, min_size, dry_run, yes } => {
+            let mut db = ledger()?;
+            let policy = accounting::Policy::load(&policy_path)?;
+            std::fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
+            let dvol = volume::identify(&dest, None)?;
+            anyhow::ensure!(!dvol.is_phone() && !dvol.is_cloud(), "copying to a phone or cloud remote is not supported");
+            let (items, skipped) = copy::plan(&db, &policy, &dvol, query::parse_size(&min_size)?)?;
+            let bytes: u64 = items.iter().map(|i| i.size).sum();
+            if skipped.unplugged > 0 {
+                writeln!(out, "{} file(s) below policy skipped: no drive holding them is plugged in", skipped.unplugged)?;
+            }
+            if skipped.unchecked > 0 {
+                writeln!(out, "{} file(s) skipped: not hashed yet, or corrupt with no good copy (see `plimsoll at-risk`)", skipped.unchecked)?;
+            }
+            if items.is_empty() {
+                writeln!(out, "Nothing to copy to {}.", dvol.label)?;
+                return Ok(());
+            }
+            if dry_run {
+                for i in &items {
+                    writeln!(out, "{}  {}", copy::describe(i), human(i.size))?;
+                }
+            }
+            writeln!(out, "{} file(s), {}, to copy into {}", items.len(), human(bytes), dest.display())?;
+            if dry_run {
+                return Ok(());
+            }
+            if !yes {
+                use std::io::IsTerminal;
+                anyhow::ensure!(std::io::stdin().is_terminal(), "not a terminal; add --yes to copy without asking");
+                write!(out, "Copy them? [y/N] ")?;
+                out.flush()?;
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !answer.trim().eq_ignore_ascii_case("y") {
+                    return Ok(());
+                }
+            }
+            // ponytail: no free-space check up front; a full disk fails each file cleanly (part file removed)
+            let (mut done, mut failed, mut exists) = (Vec::new(), 0u64, 0u64);
+            let mut labels = std::collections::BTreeSet::new();
+            for (n, i) in items.iter().enumerate() {
+                eprint!("\r\x1b[K{}/{} {}", n + 1, items.len(), copy::describe(i));
+                let _ = std::io::stderr().flush();
+                match copy::copy_one(&i.src, &dest.join(&i.rel), &i.hash) {
+                    copy::Outcome::Copied => {
+                        labels.insert(i.rel.iter().next().expect("LABEL/path").to_owned());
+                        done.push(i);
+                    }
+                    copy::Outcome::Exists => exists += 1,
+                    copy::Outcome::Failed(why) => {
+                        eprintln!("\r\x1b[K{}: {why}", i.src.display());
+                        failed += 1;
+                    }
+                }
+            }
+            eprint!("\r\x1b[K");
+            // Scan what was written: re-reads every copy, and the ledger then counts it.
+            let vol_id = store::upsert_volume(&db, &dvol, false)?;
+            let hidden: bool = db.query_row("SELECT hidden FROM volume WHERE id=?1", [vol_id], |r| r.get(0))?;
+            for label in &labels {
+                let sub = volume::identify(&dest.join(label), None)?;
+                eprintln!("scanning {}", sub.scan_root.display());
+                let o = scan::Options { excludes: Vec::new(), hidden, jobs: default_jobs(None, &sub) };
+                scan::scan(&mut db, &sub, vol_id, &o, |_| {})?;
+            }
+            let mut unconfirmed = 0u64;
+            for i in &done {
+                if !copy::recorded(&db, vol_id, &copy::ledger_path(&dvol, &i.rel), &i.hash)? {
+                    eprintln!("not confirmed by the scan (hidden or excluded name, or bad copy): {}", dest.join(&i.rel).display());
+                    unconfirmed += 1;
+                }
+            }
+            let bytes: u64 = done.iter().map(|i| i.size).sum();
+            writeln!(out, "copied {} file(s) ({}), {} confirmed by re-reading", done.len(), human(bytes), done.len() as u64 - unconfirmed)?;
+            if exists > 0 {
+                writeln!(out, "{exists} skipped: a file with that name already exists at the destination")?;
+            }
+            if failed + unconfirmed > 0 {
+                writeln!(out, "{} failed (see above)", failed + unconfirmed)?;
+                std::process::exit(2);
+            }
         }
         Cmd::Tag { ref name, ref locations } | Cmd::Untag { ref name, ref locations } => {
             let add = matches!(cli.cmd, Cmd::Tag { .. });

@@ -102,15 +102,15 @@ impl Policy {
     }
 }
 
-struct Row {
-    hash: Option<Vec<u8>>,
-    volume_id: i64,
-    label: String,
-    path: Vec<u8>,
-    size: u64,
-    copies: u32,
-    locations: u32,
-    corrupt: bool,
+pub(crate) struct Row {
+    pub hash: Option<Vec<u8>>,
+    pub volume_id: i64,
+    pub label: String,
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub copies: u32,
+    pub locations: u32,
+    pub corrupt: bool,
 }
 
 #[derive(Default)]
@@ -128,91 +128,33 @@ pub struct Filter {
 
 /// Prints files below policy, grouped by folder (largest first). Returns how many.
 pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) -> Result<u64> {
-    let ceil = policy.ceiling();
-    // ponytail: pulls every under-copied row into memory; stream per volume if catalogs reach ~10^8 files
-    let mut st = db.prepare(
-        "WITH h AS (
-           SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
-                  max(count(DISTINCT nullif(d.location, '')), 1) AS locs
-           FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
-           WHERE f.state = 'ok' AND f.hash IS NOT NULL AND f.size > 0
-           GROUP BY f.hash HAVING copies < ?1 OR locs < ?2)
-         SELECT h.hash, f.volume_id, v.label, f.path, f.size, h.copies, h.locs, 0
-           FROM h JOIN file f ON f.hash = h.hash JOIN volume v ON v.id = f.volume_id
-           WHERE f.state = 'ok'
-         UNION ALL
-         SELECT NULL, f.volume_id, v.label, f.path, f.size, 1, 1, 0
-           FROM file f JOIN volume v ON v.id = f.volume_id
-           WHERE f.state = 'ok' AND f.hash IS NULL AND f.size > 0
-         UNION ALL
-         -- Corrupt, and no good copy anywhere: the content is already lost here.
-         SELECT f.hash, f.volume_id, v.label, f.path, f.size, 0, 0, 1
-           FROM file f JOIN volume v ON v.id = f.volume_id
-           WHERE f.state = 'corrupt' AND f.size > 0
-             AND NOT EXISTS (SELECT 1 FROM file g WHERE g.hash = f.hash AND g.state = 'ok')
-         ORDER BY 1",
-    )?;
-    let rows = st.query_map(params![ceil.copies, ceil.locations], |r| {
-        Ok(Row {
-            hash: r.get(0)?,
-            volume_id: r.get(1)?,
-            label: r.get(2)?,
-            path: r.get(3)?,
-            size: r.get::<_, i64>(4)? as u64,
-            copies: r.get(5)?,
-            locations: r.get(6)?,
-            corrupt: r.get(7)?,
-        })
-    })?;
-
     let mut groups: BTreeMap<(String, String), Group> = BTreeMap::new();
     let mut listed: Vec<[String; 4]> = Vec::new();
     let mut unhashed = 0u64;
     let mut count = 0u64;
-    let mut flush = |set: &mut Vec<Row>| {
-        // All places a piece of content lives must meet the strictest rule among them.
-        let req = set.iter().fold(Req { copies: 0, locations: 0 }, |a, r| a.max(policy.require(&r.path)));
-        for r in set.drain(..) {
-            if r.copies >= req.copies && r.locations >= req.locations {
-                continue;
-            }
-            if f.volume.is_some_and(|v| v != r.volume_id) || r.size < f.min_size {
-                continue;
-            }
-            count += 1;
-            unhashed += r.hash.is_none() as u64;
-            let path = lossy(&r.path);
-            if f.list_files {
-                listed.push([
-                    format!("{}:/{path}{}", r.label, if r.corrupt { "  (corrupt)" } else { "" }),
-                    human(r.size),
-                    format!("{}/{}", r.copies, req.copies),
-                    format!("{}/{}", r.locations, req.locations),
-                ]);
-            } else {
-                let dir = path.rsplit_once('/').map_or("", |(d, _)| d).to_string();
-                let g = groups.entry((r.label, dir)).or_default();
-                g.files += 1;
-                g.bytes += r.size;
-                let mine = (r.copies, r.locations, req);
-                g.worst = Some(g.worst.map_or(mine, |w| if (mine.0, mine.1) < (w.0, w.1) { mine } else { w }));
-            }
+    below_policy(db, policy, |r, req| {
+        if f.volume.is_some_and(|v| v != r.volume_id) || r.size < f.min_size {
+            return;
         }
-    };
-    let mut set: Vec<Row> = Vec::new();
-    for row in rows {
-        let row = row?;
-        if row.hash.is_none() || set.first().is_some_and(|s| s.hash != row.hash) {
-            flush(&mut set);
+        count += 1;
+        unhashed += r.hash.is_none() as u64;
+        let path = lossy(&r.path);
+        if f.list_files {
+            listed.push([
+                format!("{}:/{path}{}", r.label, if r.corrupt { "  (corrupt)" } else { "" }),
+                human(r.size),
+                format!("{}/{}", r.copies, req.copies),
+                format!("{}/{}", r.locations, req.locations),
+            ]);
+        } else {
+            let dir = path.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+            let g = groups.entry((r.label, dir)).or_default();
+            g.files += 1;
+            g.bytes += r.size;
+            let mine = (r.copies, r.locations, req);
+            g.worst = Some(g.worst.map_or(mine, |w| if (mine.0, mine.1) < (w.0, w.1) { mine } else { w }));
         }
-        let single = row.hash.is_none();
-        set.push(row);
-        if single {
-            flush(&mut set);
-        }
-    }
-    flush(&mut set);
-
+    })?;
     let head = ["AT RISK", "SIZE", "COPIES", "PLACES"].map(String::from);
     if f.list_files {
         listed.sort_by(|a, b| a[0].cmp(&b[0]));
@@ -262,6 +204,72 @@ pub fn at_risk(db: &Connection, policy: &Policy, f: &Filter, w: &mut dyn Write) 
         .collect::<Result<_, _>>()?;
     writeln!(w, "\nCatalogs last scanned: {}", ages.join(", "))?;
     Ok(count)
+}
+
+/// Calls `each` for every catalogued copy of content below policy (ordered by hash; unhashed
+/// files count as single copies, and corrupt files with no good copy left come with `corrupt`).
+pub(crate) fn below_policy(db: &Connection, policy: &Policy, mut each: impl FnMut(Row, Req)) -> Result<()> {
+    let ceil = policy.ceiling();
+    // ponytail: pulls every under-copied row into memory; stream per volume if catalogs reach ~10^8 files
+    let mut st = db.prepare(
+        "WITH h AS (
+           SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
+                  max(count(DISTINCT nullif(d.location, '')), 1) AS locs
+           FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
+           WHERE f.state = 'ok' AND f.hash IS NOT NULL AND f.size > 0
+           GROUP BY f.hash HAVING copies < ?1 OR locs < ?2)
+         SELECT h.hash, f.volume_id, v.label, f.path, f.size, h.copies, h.locs, 0
+           FROM h JOIN file f ON f.hash = h.hash JOIN volume v ON v.id = f.volume_id
+           WHERE f.state = 'ok'
+         UNION ALL
+         SELECT NULL, f.volume_id, v.label, f.path, f.size, 1, 1, 0
+           FROM file f JOIN volume v ON v.id = f.volume_id
+           WHERE f.state = 'ok' AND f.hash IS NULL AND f.size > 0
+         UNION ALL
+         -- Corrupt, and no good copy anywhere: the content is already lost here.
+         SELECT f.hash, f.volume_id, v.label, f.path, f.size, 0, 0, 1
+           FROM file f JOIN volume v ON v.id = f.volume_id
+           WHERE f.state = 'corrupt' AND f.size > 0
+             AND NOT EXISTS (SELECT 1 FROM file g WHERE g.hash = f.hash AND g.state = 'ok')
+         ORDER BY 1",
+    )?;
+    let rows = st.query_map(params![ceil.copies, ceil.locations], |r| {
+        Ok(Row {
+            hash: r.get(0)?,
+            volume_id: r.get(1)?,
+            label: r.get(2)?,
+            path: r.get(3)?,
+            size: r.get::<_, i64>(4)? as u64,
+            copies: r.get(5)?,
+            locations: r.get(6)?,
+            corrupt: r.get(7)?,
+        })
+    })?;
+
+    let mut flush = |set: &mut Vec<Row>| {
+        // All places a piece of content lives must meet the strictest rule among them.
+        let req = set.iter().fold(Req { copies: 0, locations: 0 }, |a, r| a.max(policy.require(&r.path)));
+        for r in set.drain(..) {
+            if r.copies < req.copies || r.locations < req.locations {
+                each(r, req);
+            }
+        }
+    };
+    let mut set: Vec<Row> = Vec::new();
+    for row in rows {
+        let row = row?;
+        if row.hash.is_none() || set.first().is_some_and(|s| s.hash != row.hash) {
+            flush(&mut set);
+        }
+        let single = row.hash.is_none();
+        set.push(row);
+        if single {
+            flush(&mut set);
+        }
+    }
+    flush(&mut set);
+
+    Ok(())
 }
 
 /// Every place `hash` lives, plus a summary against the policy. Returns (copies, meets policy).
