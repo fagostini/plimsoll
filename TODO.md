@@ -14,7 +14,7 @@ Pending work after v0.1.0 (2026-11-26). The spec lives in the thinktank repo (`0
 
 - [ ] **Flathub submission**: switch the manifest source from `type: dir` to the git tag, regenerate `cargo-sources.json`, open a PR to flathub/flathub
 - [ ] **AUR** package (`plimsoll` / `plimsoll-bin`)
-- [ ] Test-install the .deb on a clean system (only its contents were checked)
+- [x] Test-installed the .deb on clean Ubuntu 24.04 (podman, 2026-12-01): installs, CLI works, GUI libs resolve, removes clean
 - [ ] Wider .deb compatibility: it needs glibc 2.39 (Ubuntu 24.04+); build on an older base if older distros matter
 - [ ] Optional: CI that runs `build-aux/release.sh` on tags (other projects have none either)
 
