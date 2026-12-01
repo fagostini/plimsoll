@@ -131,10 +131,10 @@ pub static NO_WRITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Read-only shares fall back to a key derived from the mount source.
 fn marker_uuid(mount: &Mount) -> Result<(String, bool)> {
     let path = mount.mount_point.join(MARKER);
-    if let Ok(s) = fs::read_to_string(&path) {
-        if let Some(id) = s.lines().next().filter(|l| !l.trim().is_empty()) {
-            return Ok((id.trim().to_string(), false));
-        }
+    if let Ok(s) = fs::read_to_string(&path)
+        && let Some(id) = s.lines().next().filter(|l| !l.trim().is_empty())
+    {
+        return Ok((id.trim().to_string(), false));
     }
     if NO_WRITE.load(std::sync::atomic::Ordering::Relaxed) {
         // No marker yet → not catalogued (unless it was a read-only share, keyed like this).

@@ -44,4 +44,4 @@ Pending work after v0.1.0 (2026-11-26). The spec lives in the thinktank repo (`0
 
 ## Housekeeping
 
-- [ ] 3 clippy warnings, from newer lints: `accounting.rs` (type complexity), `verify.rs` (type complexity), `volume.rs` (collapsible `if`)
+- [x] Clippy clean (type aliases for two row tuples, let-chain in `volume.rs`)

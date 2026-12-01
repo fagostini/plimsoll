@@ -124,7 +124,8 @@ pub fn verify(
 
     let coarse = vol.coarse_mtime();
     let mut s = Stats::default();
-    let mut bad: Vec<(String, String, Vec<u8>, i64, Option<i64>)> = Vec::new(); // (path, why, hash, id, inode)
+    type Bad = (String, String, Vec<u8>, i64, Option<i64>); // (path, why, hash, id, inode)
+    let mut bad: Vec<Bad> = Vec::new();
     let mut recovered: Vec<String> = Vec::new();
 
     let mut writes = Vec::new();

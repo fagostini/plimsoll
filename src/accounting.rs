@@ -272,7 +272,8 @@ pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) 
          FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
          WHERE f.hash = ?1 ORDER BY f.state != 'ok', d.serial, v.label, f.path",
     )?;
-    let rows: Vec<(String, Vec<u8>, String, i64, String, String, String)> = st
+    type Row = (String, Vec<u8>, String, i64, String, String, String); // label, path, state, dev, location, serial, verified
+    let rows: Vec<Row> = st
         .query_map([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<Result<_, _>>()?;
     if rows.is_empty() {
