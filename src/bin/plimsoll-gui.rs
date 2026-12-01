@@ -3,9 +3,9 @@
 //! Scans and verifies run as `plimsoll` child processes, like `plimsoll watch`.
 
 use anyhow::{Context, Result};
-use plimsoll::{accounting, query, retire, store};
+use plimsoll::{accounting, query, retire, store, tags};
 use rusqlite::{Connection, OptionalExtension, params};
-use slint::{ModelRc, SharedString, StandardListViewItem, VecModel};
+use slint::{Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 use std::cell::RefCell;
 use std::io::Read;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { Button, LineEdit, StandardTableView, TabWidget, ComboBox, CheckBox, ScrollView, HorizontalBox, VerticalBox, Palette } from "std-widgets.slint";
+    import { Button, LineEdit, StandardTableView, TabWidget, ComboBox, CheckBox, ScrollView, StandardListView, HorizontalBox, VerticalBox, Palette } from "std-widgets.slint";
 
     export global Mono {
         in property <string> family: "monospace";
@@ -72,6 +72,8 @@ slint::slint! {
         in-out property <int> copies-filter;  // 0 = any, then 0, 1, 2, 3, 4+ copies
         in-out property <int> places-filter;  // 0 = any, then 1, 2, 3+ places
         callback filter-changed();
+        in-out property <string> tag-name;
+        callback tag(int, string, bool);  // row, tag, add (false = remove)
 
         // At risk
         in-out property <int> risk-volume: 0;
@@ -79,6 +81,17 @@ slint::slint! {
         in-out property <bool> per-file;
         in property <string> risk-report;
         callback at-risk(int, string, bool);
+        in-out property <string> copy-dest;
+        in-out property <bool> copy-previewed;  // Copy now only after a preview of this destination
+        callback pick-copy-dest();
+        callback copy-at-risk(string, string, bool);  // dest, min size, really copy (false = preview)
+
+        // Tags
+        in property <[StandardListViewItem]> tag-names;
+        in-out property <int> tag-row: -1;
+        in property <string> tag-report;
+        callback show-tags();
+        callback tag-selected(int);
 
         // Retire
         in-out property <int> retire-volume: 1;
@@ -99,9 +112,9 @@ slint::slint! {
             { tab: 0, title: "2. Keep the catalog current",
               body: "Select a drive in the table, then:\n\n•  Rescan: picks up changes\n•  Verify: catches silent corruption\n•  Set location: home, offsite…" },
             { tab: 1, title: "3. Browse and find",
-              body: "Works even with the drives unplugged.\n\n•  Double-click a folder to open it\n•  Select a file to see all its copies\n•  Find searches every drive by name" },
+              body: "Works even with the drives unplugged.\n\n•  Double-click a folder to open it\n•  Select a file to see all its copies\n•  Find searches every drive by name\n•  Tag a file or folder: the tag follows every copy (see the Tags tab)" },
             { tab: 2, title: "4. Files at risk",
-              body: "Click Check to list files with too few copies.\n\nThe default is 2 copies of everything. Change it in ~/.config/plimsoll/policy.toml." },
+              body: "Click Check to list files with too few copies.\n\nThe default is 2 copies of everything. Change it in ~/.config/plimsoll/policy.toml.\n\nTo fix them, choose a folder on another drive, click Preview copies, then Copy now." },
             { tab: 3, title: "5. Can I wipe this drive?",
               body: "Pick a drive and click Check.\n\nIt says \"Safe to wipe\" only if every file has enough copies elsewhere." },
             { tab: 0, title: "You're set",
@@ -167,7 +180,12 @@ slint::slint! {
                             current-row-changed(i) => { root.entry-selected(i); }
                             row-pointer-event(i, e, p) => { if e.kind == PointerEventKind.down && e.button == PointerEventButton.left { root.open(i); } }
                         }
-                        Text { text: "Double-click a folder to open it; select a file or folder to see its copies. A folder shows the fewest copies among its files."; color: #888; }
+                        HorizontalBox {
+                            Text { text: "Double-click a folder to open it; select a file or folder to see its copies. A folder shows the fewest copies among its files."; color: #888; vertical-alignment: center; horizontal-stretch: 1; }
+                            LineEdit { placeholder-text: "Tag (taxes, wedding…)"; text <=> root.tag-name; width: 200px; }
+                            Button { text: "Tag"; enabled: root.entry-row >= 0 && root.tag-name != ""; clicked => { root.tag(root.entry-row, root.tag-name, true); } }
+                            Button { text: "Untag"; enabled: root.entry-row >= 0 && root.tag-name != ""; clicked => { root.tag(root.entry-row, root.tag-name, false); } }
+                        }
                         Report { text: root.details; vertical-stretch: 1; }
                     }
                 }
@@ -177,9 +195,17 @@ slint::slint! {
                         HorizontalBox {
                             ComboBox { model: root.volume-names; current-index <=> root.risk-volume; }
                             Text { text: "Ignore files smaller than"; vertical-alignment: center; }
-                            LineEdit { text <=> root.min-size; width: 80px; }
+                            LineEdit { text <=> root.min-size; width: 80px; edited => { root.copy-previewed = false; } }
                             CheckBox { text: "One line per file"; checked <=> root.per-file; }
                             Button { text: "Check"; primary: true; clicked => { root.at-risk(root.risk-volume, root.min-size, root.per-file); } }
+                        }
+                        HorizontalBox {
+                            Text { text: "Make another copy of every file below policy, from plugged-in drives, into"; vertical-alignment: center; }
+                            LineEdit { placeholder-text: "Folder on another drive"; text <=> root.copy-dest; enabled: !root.busy; edited => { root.copy-previewed = false; } }
+                            Button { text: "Choose…"; enabled: !root.busy; clicked => { root.pick-copy-dest(); } }
+                            Button { text: "Preview copies"; enabled: root.copy-dest != "" && !root.busy; clicked => { root.copy-previewed = true; root.copy-at-risk(root.copy-dest, root.min-size, false); } }
+                            Button { text: "Copy now"; primary: true; enabled: root.copy-previewed && !root.busy; clicked => { root.copy-previewed = false; root.copy-at-risk(root.copy-dest, root.min-size, true); } }
+                            Button { text: "Stop"; enabled: root.busy; clicked => { root.stop(); } }
                         }
                         Report { text: root.risk-report; }
                     }
@@ -200,6 +226,21 @@ slint::slint! {
                             Text { text: root.retire-verdict; color: white; font-size: 18px; font-weight: 700; }
                         }
                         Report { text: root.retire-report; }
+                    }
+                }
+                Tab {
+                    title: "Tags";
+                    VerticalBox {
+                        Text { text: "A tag belongs to the content, so it follows every copy on every drive. Tag files in Browse."; wrap: word-wrap; color: #888; }
+                        HorizontalBox {
+                            StandardListView {
+                                width: 220px;
+                                model: root.tag-names;
+                                current-item <=> root.tag-row;
+                                current-item-changed(i) => { root.tag-selected(i); }
+                            }
+                            Report { text: root.tag-report; }
+                        }
                     }
                 }
             }
@@ -355,13 +396,13 @@ fn main() -> Result<()> {
     let running: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> = Default::default();
     let run = {
         let (ui, running) = (ui.as_weak(), running.clone());
-        move |args: Vec<String>| {
+        move |args: Vec<String>, report: fn(&App, SharedString)| {
             let handle = ui.clone();
             ui.unwrap().set_busy(true);
-            ui.unwrap().set_vol_report(format!("plimsoll {}\n", args.join(" ")).into());
+            report(&ui.unwrap(), format!("plimsoll {}\n", args.join(" ")).into());
             let (cli, running) = (cli.clone(), running.clone());
             std::thread::spawn(move || {
-                let set = |status: String, report: Option<String>, done: bool| {
+                let set = |status: String, text: Option<String>, done: bool| {
                     let _ = handle.upgrade_in_event_loop(move |ui| {
                         if done {
                             ui.set_busy(false);
@@ -369,8 +410,8 @@ fn main() -> Result<()> {
                             ui.invoke_refresh();
                         }
                         ui.set_status(status.into());
-                        if let Some(r) = report {
-                            ui.set_vol_report(r.into());
+                        if let Some(r) = text {
+                            report(&ui, r.into());
                         }
                     });
                 };
@@ -449,7 +490,7 @@ fn main() -> Result<()> {
             if !label.trim().is_empty() {
                 a.extend(["--label".into(), label.trim().to_string()]);
             }
-            run(a);
+            run(a, App::set_vol_report);
         }
     });
     let mount_of = {
@@ -464,7 +505,7 @@ fn main() -> Result<()> {
             }
             // The checkbox mirrors the volume's setting (see vol-selected), so unticking it here
             // turns hidden files off: already-catalogued ones are marked gone.
-            Some((m, _)) => run(vec!["scan".into(), m, if hidden { "--hidden" } else { "--no-hidden" }.into()]),
+            Some((m, _)) => run(vec!["scan".into(), m, if hidden { "--hidden" } else { "--no-hidden" }.into()], App::set_vol_report),
             None => {}
         }
     });
@@ -473,7 +514,7 @@ fn main() -> Result<()> {
         move |row| match mount_of(row) {
             Some((_, true)) => ui.unwrap().set_status("cloud copies are checked by rescanning (provider hashes)".into()),
             Some((m, _)) if !std::path::Path::new(&m).is_dir() => ui.unwrap().set_status(format!("{m} is not mounted").into()),
-            Some((m, _)) => run(vec!["verify".into(), m]),
+            Some((m, _)) => run(vec!["verify".into(), m], App::set_vol_report),
             None => {}
         }
     });
@@ -553,7 +594,7 @@ fn main() -> Result<()> {
                 Ok(uuid) => {
                     ui.set_vol_row(-1);
                     ui.set_busy_note(format!("Forgetting \"{label}\"…\n\nThis can take a while for large volumes.").into());
-                    run(vec!["forget".into(), uuid]);
+                    run(vec!["forget".into(), uuid], App::set_vol_report);
                 }
                 Err(e) => ui.set_status(format!("{e:#}").into()),
             }
@@ -745,6 +786,78 @@ fn main() -> Result<()> {
         }
     });
 
+    ui.on_pick_copy_dest({
+        let ui = ui.as_weak();
+        move || {
+            if let Some(dir) = rfd::FileDialog::new().set_title("Folder on another drive for the copies").pick_folder() {
+                let ui = ui.unwrap();
+                ui.set_copy_dest(dir.to_string_lossy().into_owned().into());
+                ui.set_copy_previewed(false);
+            }
+        }
+    });
+    ui.on_copy_at_risk({
+        let run = run.clone();
+        move |dest, min, really| {
+            // The confirmation is the preview: Copy now is enabled only after one, for this folder.
+            let mut a = vec!["copy-at-risk".to_string(), dest.to_string(), "--min-size".into(), min.to_string()];
+            a.push(if really { "--yes" } else { "--dry-run" }.into());
+            run(a, App::set_risk_report)
+        }
+    });
+    // --- Tags ---
+    let show_tags = {
+        let (ui, ledger) = (ui.as_weak(), ledger.clone());
+        move || {
+            let ui = ui.unwrap();
+            let names: Result<Vec<StandardListViewItem>> = ledger().and_then(|db| {
+                let mut st = db.prepare("SELECT DISTINCT name FROM tag ORDER BY name COLLATE NOCASE")?;
+                let v = st.query_map([], |r| r.get::<_, String>(0))?.map(|r| r.map(|n| StandardListViewItem::from(n.as_str()))).collect::<Result<_, _>>()?;
+                Ok(v)
+            });
+            match names {
+                Ok(n) => {
+                    ui.set_tag_report(text(|w| tags::list(&ledger()?, w)).into());
+                    ui.set_tag_names(ModelRc::new(VecModel::from(n)));
+                    ui.set_tag_row(-1);
+                }
+                Err(e) => ui.set_tag_report(format!("{e:#}").into()),
+            }
+        }
+    };
+    show_tags();
+    ui.on_show_tags(show_tags.clone());
+    ui.on_tag_selected({
+        let (ui, ledger) = (ui.as_weak(), ledger.clone());
+        move |i| {
+            let ui = ui.unwrap();
+            let Some(name) = ui.get_tag_names().row_data(i as usize).map(|it| it.text) else { return };
+            ui.set_tag_report(text(|w| {
+                use std::io::Write;
+                writeln!(w, "{name}\n")?;
+                tags::show(&ledger()?, &name, w)?;
+                Ok(())
+            }).into());
+        }
+    });
+    ui.on_tag({
+        let (ui, target, ledger, show_tags) = (ui.as_weak(), target.clone(), ledger.clone(), show_tags.clone());
+        move |row, name, add| {
+            let Some((loc, _)) = target(row) else { return };
+            let r = ledger().and_then(|mut db| {
+                let (id, _, path) = query::resolve_location(&db, &loc)?;
+                let (hashes, unhashed) = tags::hashes_at(&db, id, &path)?;
+                Ok((tags::set(&mut db, &name, &hashes, add)?, unhashed))
+            });
+            let verb = if add { "tagged" } else { "untagged" };
+            ui.unwrap().set_status(match r {
+                Ok((n, 0)) => format!("{verb} {n} file(s) as \"{name}\"").into(),
+                Ok((n, u)) => format!("{verb} {n} file(s) as \"{name}\"; {u} not hashed yet were skipped").into(),
+                Err(e) => format!("{e:#}").into(),
+            });
+            show_tags();
+        }
+    });
     // --- Tutorial: shown until finished or skipped once ---
     let tour_marker = store::xdg("XDG_CONFIG_HOME", ".config").join("plimsoll/tutorial-done");
     if !tour_marker.exists() {

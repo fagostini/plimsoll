@@ -210,8 +210,11 @@ fn run() -> Result<()> {
         Cmd::CopyAtRisk { dest, min_size, dry_run, yes } => {
             let mut db = ledger()?;
             let policy = accounting::Policy::load(&policy_path)?;
-            std::fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
-            let dvol = volume::identify(&dest, None)?;
+            if !dry_run {
+                std::fs::create_dir_all(&dest).with_context(|| format!("cannot create {}", dest.display()))?;
+            }
+            // A dry run creates nothing: look at the nearest folder that exists.
+            let dvol = volume::identify(dest.ancestors().find(|p| p.exists()).unwrap_or(&dest), None)?;
             anyhow::ensure!(!dvol.is_phone() && !dvol.is_cloud(), "copying to a phone or cloud remote is not supported");
             let (items, skipped) = copy::plan(&db, &policy, &dvol, query::parse_size(&min_size)?)?;
             let bytes: u64 = items.iter().map(|i| i.size).sum();
