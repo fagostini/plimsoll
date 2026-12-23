@@ -1,6 +1,6 @@
 # TODO
 
-Pending work after v0.1.0 (2026-11-26). The spec lives in the thinktank repo (`07-storage-ledger.md`).
+Pending work after v0.1.0 (2026-11-26). The original spec is archived outside this repo.
 
 ## Milestones
 
