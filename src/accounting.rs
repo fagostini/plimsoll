@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Req {
     pub copies: u32,
     pub locations: u32,
@@ -272,60 +272,116 @@ pub(crate) fn below_policy(db: &Connection, policy: &Policy, mut each: impl FnMu
     Ok(())
 }
 
-/// Every place `hash` lives, plus a summary against the policy. Returns (copies, meets policy).
-pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) -> Result<(u32, bool)> {
+/// One catalogued copy of a file.
+pub struct Copy {
+    pub label: String,
+    pub path: Vec<u8>,
+    pub state: String,
+    pub location: String,
+    pub serial: String,
+    pub verified: String,
+}
+
+pub struct Copies {
+    /// Good copies first.
+    pub rows: Vec<Copy>,
+    pub copies: u32,
+    pub places: u32,
+    pub req: Req,
+    /// Cloud files of the same size with a different provider hash: not copies, but worth knowing.
+    pub near: Vec<String>,
+}
+
+impl Copies {
+    pub fn meets(&self) -> bool {
+        !self.rows.is_empty() && self.copies >= self.req.copies && self.places >= self.req.locations
+    }
+}
+
+/// Every place `hash` lives, counted against the policy.
+pub fn copies_of(db: &Connection, policy: &Policy, hash: &[u8]) -> Result<Copies> {
     let mut st = db.prepare(
         "SELECT v.label, f.path, f.state, d.id, coalesce(d.location, ''), d.serial,
                 coalesce(datetime(f.verified_at, 'unixepoch', 'localtime'), 'never')
          FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
          WHERE f.hash = ?1 ORDER BY f.state != 'ok', d.serial, v.label, f.path",
     )?;
-    type Row = (String, Vec<u8>, String, i64, String, String, String); // label, path, state, dev, location, serial, verified
-    let rows: Vec<Row> = st
-        .query_map([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
-        .collect::<Result<_, _>>()?;
-    if rows.is_empty() {
-        writeln!(w, "No copies in the ledger.")?;
-        return Ok((0, false));
-    }
-    let mut out = vec![["WHERE", "STATE", "LOCATION", "DEVICE", "VERIFIED"].map(String::from)];
+    let mut found = st.query([hash])?;
+    let mut rows = Vec::new();
     let mut devices = std::collections::HashSet::new();
     let mut locations = std::collections::HashSet::new();
     let mut req = Req { copies: 0, locations: 0 };
-    for (label, path, state, dev, loc, serial, verified) in &rows {
+    while let Some(r) = found.next()? {
+        let c = Copy { label: r.get(0)?, path: r.get(1)?, state: r.get(2)?, location: r.get(4)?, serial: r.get(5)?, verified: r.get(6)? };
         // Every path the content was ever at sets the requirement, even if no good copy is left there.
-        req = req.max(policy.require(path));
-        if state == "ok" {
-            devices.insert(*dev);
-            if !loc.is_empty() {
-                locations.insert(loc.clone());
+        req = req.max(policy.require(&c.path));
+        if c.state == "ok" {
+            devices.insert(r.get::<_, i64>(3)?);
+            if !c.location.is_empty() {
+                locations.insert(c.location.clone());
             }
         }
-        let loc = if loc.is_empty() { "-".to_string() } else { loc.clone() };
-        out.push([format!("{label}:/{}", lossy(path)), state.clone(), loc, serial.clone(), verified.clone()]);
+        rows.push(c);
     }
-    crate::query::table(w, out.iter(), &[])?;
-    let c = devices.len() as u32;
-    let l = if c == 0 { 0 } else { (locations.len() as u32).max(1) };
-    let verdict = if c >= req.copies && l >= req.locations { "meets policy" } else { "BELOW POLICY" };
-    writeln!(w, "\n{c} of {} copies, {l} of {} locations: {verdict}", req.copies, req.locations)?;
-    // Same size in the cloud but a different provider hash: not a copy, but worth knowing.
+    let copies = devices.len() as u32;
+    let places = if copies == 0 { 0 } else { (locations.len() as u32).max(1) };
     let mut near = db.prepare(
         "SELECT v.label, f.path FROM file f JOIN volume v ON v.id = f.volume_id
          WHERE f.hash IS NULL AND f.sha1 IS NOT NULL AND f.state = 'ok'
            AND f.size = (SELECT size FROM file WHERE hash = ?1 LIMIT 1) ORDER BY 1, 2",
     )?;
-    for r in near.query_map([hash], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)))? {
-        let (label, path) = r?;
-        writeln!(w, "size match, different content (not counted): {label}:/{}", lossy(&path))?;
+    let near = near
+        .query_map([hash], |r| Ok(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&r.get::<_, Vec<u8>>(1)?))))?
+        .collect::<Result<_, _>>()?;
+    Ok(Copies { rows, copies, places, req, near })
+}
+
+/// Prints `copies_of`. Returns (copies, meets policy).
+pub fn copies(db: &Connection, policy: &Policy, hash: &[u8], w: &mut dyn Write) -> Result<(u32, bool)> {
+    let r = copies_of(db, policy, hash)?;
+    if r.rows.is_empty() {
+        writeln!(w, "No copies in the ledger.")?;
+        return Ok((0, false));
     }
-    Ok((c, verdict == "meets policy"))
+    let mut out = vec![["WHERE", "STATE", "LOCATION", "DEVICE", "VERIFIED"].map(String::from)];
+    for c in &r.rows {
+        let loc = if c.location.is_empty() { "-".to_string() } else { c.location.clone() };
+        out.push([format!("{}:/{}", c.label, lossy(&c.path)), c.state.clone(), loc, c.serial.clone(), c.verified.clone()]);
+    }
+    crate::query::table(w, out.iter(), &[])?;
+    let verdict = if r.meets() { "meets policy" } else { "BELOW POLICY" };
+    writeln!(w, "\n{} of {} copies, {} of {} locations: {verdict}", r.copies, r.req.copies, r.places, r.req.locations)?;
+    for n in &r.near {
+        writeln!(w, "size match, different content (not counted): {n}")?;
+    }
+    Ok((r.copies, r.meets()))
 }
 
 /// Where whole copies of a folder live: another folder (any volume, any name) holding every
 /// file of this one, same content at the same relative path. Extra files there don't matter.
-/// Returns (whole-folder copies, places). Empty files are skipped: they can't be lost.
-pub fn folder_copies(db: &Connection, policy: &Policy, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<(u32, u32)> {
+/// Empty files are skipped: they can't be lost.
+pub struct FolderCopies {
+    pub files: u64,
+    /// This folder first, then whole copies, then the most complete partial ones.
+    pub list: Vec<FolderCopy>,
+    /// Whole-folder copies and places.
+    pub copies: u32,
+    pub places: u32,
+    /// Fewest (copies, places) of any single file.
+    pub fewest: (u32, u32),
+    pub below: u64,
+    pub unhashed: u64,
+}
+
+pub struct FolderCopy {
+    pub label: String,
+    pub path: Vec<u8>,
+    pub matched: u64,
+    pub location: String,
+    pub serial: String,
+}
+
+pub fn folder_copies_of(db: &Connection, policy: &Policy, vol: i64, dir: &[u8]) -> Result<FolderCopies> {
     let (lo, hi) = if dir.is_empty() { (Vec::new(), vec![0xff]) } else { ([dir, b"/"].concat(), [dir, b"0"].concat()) };
     let mut st = db.prepare(
         "SELECT path, hash FROM file WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state = 'ok' AND size > 0",
@@ -333,8 +389,7 @@ pub fn folder_copies(db: &Connection, policy: &Policy, vol: i64, dir: &[u8], w: 
     type Member = (Vec<u8>, Option<Vec<u8>>); // (path, hash)
     let members: Vec<Member> = st.query_map(params![vol, lo, hi], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     if members.is_empty() {
-        writeln!(w, "No files to copy in this folder.")?;
-        return Ok((0, 0));
+        return Ok(FolderCopies { files: 0, list: Vec::new(), copies: 0, places: 0, fewest: (0, 0), below: 0, unhashed: 0 });
     }
     // ponytail: one indexed query per file; fine for ~10^5 files, batch by hash if folders get bigger
     let mut others = db.prepare_cached(
@@ -380,34 +435,52 @@ pub fn folder_copies(db: &Connection, policy: &Policy, vol: i64, dir: &[u8], w: 
     let n = members.len() as u64;
     let me = (vol, dir.to_vec());
     let mut list: Vec<_> = found.into_iter().collect();
-    // This folder first, then whole copies, then the most complete partial ones.
     list.sort_by_key(|(k, x)| (*k != me, std::cmp::Reverse(x.4), x.0.clone()));
-    let mut out = vec![["WHERE", "FILES", "LOCATION", "DEVICE"].map(String::from)];
     let (mut devs, mut locs) = (std::collections::HashSet::new(), std::collections::HashSet::new());
-    let mut partial = 0;
-    for ((_, prefix), (label, dev, loc, serial, m)) in &list {
+    for (_, (_, dev, loc, _, m)) in &list {
         if *m == n {
             devs.insert(*dev);
             if !loc.is_empty() {
                 locs.insert(loc.clone());
             }
-        } else {
+        }
+    }
+    // Unhashed files can't be matched anywhere, not even here.
+    let copies = devs.len() as u32;
+    let places = if copies == 0 { 0 } else { (locs.len() as u32).max(1) };
+    let list = list
+        .into_iter()
+        .map(|((_, path), (label, _, location, serial, matched))| FolderCopy { label, path, matched, location, serial })
+        .collect();
+    Ok(FolderCopies { files: n, list, copies, places, fewest, below, unhashed })
+}
+
+/// Prints `folder_copies_of`. Returns (whole-folder copies, places).
+pub fn folder_copies(db: &Connection, policy: &Policy, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<(u32, u32)> {
+    let r = folder_copies_of(db, policy, vol, dir)?;
+    let (n, fewest, below, unhashed) = (r.files, r.fewest, r.below, r.unhashed);
+    if n == 0 {
+        writeln!(w, "No files to copy in this folder.")?;
+        return Ok((0, 0));
+    }
+    let mut out = vec![["WHERE", "FILES", "LOCATION", "DEVICE"].map(String::from)];
+    let mut partial = 0;
+    for f in &r.list {
+        if f.matched < n {
             partial += 1;
             if partial > 10 {
                 continue;
             }
         }
-        let files = if *m == n { "all".to_string() } else { format!("{m} of {n}") };
-        let loc = if loc.is_empty() { "-".to_string() } else { loc.clone() };
-        out.push([format!("{label}:/{}", lossy(prefix)), files, loc, serial.clone()]);
+        let files = if f.matched == n { "all".to_string() } else { format!("{} of {n}", f.matched) };
+        let loc = if f.location.is_empty() { "-".to_string() } else { f.location.clone() };
+        out.push([format!("{}:/{}", f.label, lossy(&f.path)), files, loc, f.serial.clone()]);
     }
     crate::query::table(w, out.iter(), &[1])?;
     if partial > 10 {
         writeln!(w, "… and {} more partial copies", partial - 10)?;
     }
-    // Unhashed files can't be matched anywhere, not even here.
-    let c = devs.len() as u32;
-    let l = if c == 0 { 0 } else { (locs.len() as u32).max(1) };
+    let (c, l) = (r.copies, r.places);
     writeln!(w, "\nWhole folder: {c} copies, {l} locations (same files at the same paths)")?;
     writeln!(w, "File by file: every file has at least {} copies in {} locations", fewest.0, fewest.1)?;
     if below > 0 {

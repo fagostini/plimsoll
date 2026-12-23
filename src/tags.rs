@@ -74,29 +74,50 @@ pub fn list(db: &Connection, w: &mut dyn Write) -> Result<()> {
     table(w, std::iter::once(&head).chain(&rows), &[1, 2, 3])
 }
 
-/// Every copy of every file tagged `name`; contents with no copy left print where they were tagged.
-/// Returns false if no file has that tag.
-pub fn show(db: &Connection, name: &str, w: &mut dyn Write) -> Result<bool> {
+/// One copy of a tagged file, or (`size` None) a tagged file with no copy left.
+pub struct Item {
+    /// VOLUME:/path, or where it was tagged if no copy is left.
+    pub loc: String,
+    pub size: Option<u64>,
+    pub corrupt: bool,
+    pub hash: Vec<u8>,
+}
+
+/// Every copy of every file tagged `name`; files with no copy left come last.
+pub fn items(db: &Connection, name: &str) -> Result<Vec<Item>> {
     let mut st = db.prepare(
-        "SELECT v.label, f.path, f.size, f.state, t.seen
+        "SELECT v.label, f.path, f.size, f.state, t.seen, t.hash
          FROM tag t LEFT JOIN file f ON f.hash = t.hash AND f.state != 'gone'
            LEFT JOIN volume v ON v.id = f.volume_id
          WHERE t.name = ?1 ORDER BY v.label IS NULL, v.label, f.path, t.hash",
     )?;
     let mut rows = st.query([name.trim()])?;
-    let mut any = false;
+    let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        any = true;
-        match r.get::<_, Option<String>>(0)? {
-            Some(label) => {
-                let corrupt = if r.get::<_, String>(3)? == "corrupt" { "  CORRUPT" } else { "" };
-                let path = lossy(&r.get::<_, Vec<u8>>(1)?);
-                writeln!(w, "{label}:/{path}  {}{corrupt}", human(r.get::<_, i64>(2)? as u64))?;
-            }
-            None => writeln!(w, "NO COPY LEFT  was {}", r.get::<_, String>(4)?)?,
+        let hash = r.get(5)?;
+        out.push(match r.get::<_, Option<String>>(0)? {
+            Some(label) => Item {
+                loc: format!("{label}:/{}", lossy(&r.get::<_, Vec<u8>>(1)?)),
+                size: Some(r.get::<_, i64>(2)? as u64),
+                corrupt: r.get::<_, String>(3)? == "corrupt",
+                hash,
+            },
+            None => Item { loc: r.get(4)?, size: None, corrupt: false, hash },
+        });
+    }
+    Ok(out)
+}
+
+/// Prints `items`. Returns false if no file has that tag.
+pub fn show(db: &Connection, name: &str, w: &mut dyn Write) -> Result<bool> {
+    let items = items(db, name)?;
+    for i in &items {
+        match i.size {
+            Some(s) => writeln!(w, "{}  {}{}", i.loc, human(s), if i.corrupt { "  CORRUPT" } else { "" })?,
+            None => writeln!(w, "NO COPY LEFT  was {}", i.loc)?,
         }
     }
-    Ok(any)
+    Ok(!items.is_empty())
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 pub mod accounting;
 pub mod cloud;
 pub mod copy;
+pub mod map;
 pub mod query;
 pub mod retire;
 pub mod scan;

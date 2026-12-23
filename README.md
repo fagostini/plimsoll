@@ -11,7 +11,7 @@
 ![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange)
 
-<img src="data/screenshots/retire.png" alt="Retire check: Safe to wipe" width="720">
+<img src="data/screenshots/map.png" alt="The copy map: folders against drives" width="720">
 
 </div>
 
@@ -33,12 +33,12 @@ NAS shares, cloud remotes), keyed by content (BLAKE3). It answers:
 
 <table>
   <tr>
-    <td width="50%"><img src="data/screenshots/volumes.png" alt="Volumes tab"><br><sub><b>Volumes</b>: every catalogued drive, where it lives, when it was last scanned.</sub></td>
-    <td width="50%"><img src="data/screenshots/browse.png" alt="Browse tab"><br><sub><b>Browse</b>: navigate any drive offline and see every copy of a file.</sub></td>
+    <td width="50%"><img src="data/screenshots/map.png" alt="Copy map"><br><sub><b>All drives</b>: your folders against your drives. Yellow is below your copy policy.</sub></td>
+    <td width="50%"><img src="data/screenshots/drive.png" alt="One drive"><br><sub><b>One drive</b>: browse it unplugged and see every copy of a file.</sub></td>
   </tr>
   <tr>
-    <td width="50%"><img src="data/screenshots/at-risk.png" alt="At risk tab"><br><sub><b>At risk</b>: folders below their copy policy, largest first.</sub></td>
-    <td width="50%"><img src="data/screenshots/retire.png" alt="Retire tab"><br><sub><b>Retire</b>: a drive is safe to wipe only if nothing would be lost.</sub></td>
+    <td width="50%"><img src="data/screenshots/at-risk.png" alt="Files below policy"><br><sub><b>Below policy</b>: only the files with too few copies.</sub></td>
+    <td width="50%"><img src="data/screenshots/wipe.png" alt="If I wipe it?"><br><sub><b>If I wipe it?</b>: what would be lost, before you do it.</sub></td>
   </tr>
 </table>
 
@@ -75,7 +75,9 @@ plimsoll forget Archive1                             # drop a wiped or mistaken 
 plimsoll watch                                       # on plug-in, ask, then rescan + verify
 ```
 
-The desktop app (`plimsoll-gui`) covers the same flows. A running scan or verify can be
+The desktop app (`plimsoll-gui`) covers the same flows. It opens on a map of your folders
+against your drives, counting each file once even if drives keep it under different folders;
+pick a drive, a search or a tag for the files themselves. A running scan or verify can be
 stopped at any time (Ctrl+C on the CLI, **Stop** in the app); nothing is lost, and the next
 scan of that drive picks up where it left off.
 

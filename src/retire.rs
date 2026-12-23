@@ -34,15 +34,26 @@ struct Row {
     verified_at: Option<i64>,
 }
 
+/// What stands in the way of wiping; all empty = safe.
 #[derive(Default)]
-struct Problems {
-    short: Vec<String>,
-    stale: Vec<String>,
-    unhashed: Vec<String>,
+pub struct Problems {
+    /// What was checked, for the report.
+    pub what: String,
+    /// Files that would fall below policy, and how many of them would have no copy left.
+    pub short: Vec<String>,
+    pub gone: usize,
+    pub stale: Vec<String>,
+    pub unhashed: Vec<String>,
     /// Corrupt here and no good copy anywhere: wiping drops the last (damaged) bytes.
-    lost: Vec<String>,
-    stale_volumes: Vec<String>,
-    bytes_short: u64,
+    pub lost: Vec<String>,
+    pub stale_volumes: Vec<String>,
+    pub bytes_short: u64,
+}
+
+impl Problems {
+    pub fn safe(&self) -> bool {
+        self.stale_volumes.is_empty() && self.short.is_empty() && self.stale.is_empty() && self.unhashed.is_empty() && self.lost.is_empty()
+    }
 }
 
 /// (copies, places). Disks with no location set count as a place only if no copy has one.
@@ -53,8 +64,15 @@ fn count(rows: &[&Row]) -> (u32, u32) {
     (d.len() as u32, places)
 }
 
-/// Returns true when the volume (or disk) is safe to wipe.
+/// Prints `check`. Returns true when the volume (or disk) is safe to wipe.
 pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut dyn Write) -> Result<bool> {
+    let p = check(db, policy, vol_id, o)?;
+    report(&p, o, w)?;
+    Ok(p.safe())
+}
+
+/// Everything that makes wiping the volume (or disk) unsafe.
+pub fn check(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts) -> Result<Problems> {
     let (label, device): (String, i64) =
         db.query_row("SELECT label, device_id FROM volume WHERE id = ?1", [vol_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     // Which volumes disappear.
@@ -100,7 +118,7 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
     )?;
     let what = if o.whole_disk { format!("whole disk of \"{label}\"") } else { format!("\"{label}\"") };
     let names: Vec<&str> = targets.iter().map(|t| t.1.as_str()).collect();
-    writeln!(w, "Retiring {what} ({}): {files} files, {}", names.join(", "), human(bytes as u64))?;
+    p.what = format!("Retiring {what} ({}): {files} files, {}", names.join(", "), human(bytes as u64));
 
     // 2. Unhashed files: their content is unknown, so they can't be shown to exist elsewhere.
     let mut st = db.prepare(&format!(
@@ -173,6 +191,7 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
         } else {
             let (c, l) = count(&rest);
             p.bytes_short += first.size;
+            p.gone += (c == 0) as usize;
             p.short.push(format!(
                 "{shown}{extra}  {}  — {c} of {} copies, {l} of {} places would remain",
                 human(first.size),
@@ -200,8 +219,13 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
         });
     }
     judge(&mut set);
+    p.short.sort();
+    p.stale.sort();
+    Ok(p)
+}
 
-    // Report.
+pub fn report(p: &Problems, o: &Opts, w: &mut dyn Write) -> Result<()> {
+    writeln!(w, "{}", p.what)?;
     let section = |w: &mut dyn Write, title: String, items: &[String]| -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -218,8 +242,6 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
     };
     let files = |n: usize| if n == 1 { "1 file".to_string() } else { format!("{n} files") };
     let are = |n: usize| if n == 1 { "is" } else { "are" };
-    p.short.sort();
-    p.stale.sort();
     section(w, "Catalog not trustworthy enough:".into(), &p.stale_volumes)?;
     section(w, format!("{} ({}) would fall below policy:", files(p.short.len()), human(p.bytes_short)), &p.short)?;
     section(
@@ -247,13 +269,12 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
         &p.lost,
     )?;
 
-    let safe = p.stale_volumes.is_empty() && p.short.is_empty() && p.stale.is_empty() && p.unhashed.is_empty() && p.lost.is_empty();
-    if safe {
+    if p.safe() {
         writeln!(w, "\n✓ SAFE to wipe: every file keeps its required copies elsewhere, verified within {} days.", o.max_age_days)?;
     } else {
         writeln!(w, "\nNOT SAFE to wipe.")?;
     }
-    Ok(safe)
+    Ok(())
 }
 
 #[cfg(test)]
