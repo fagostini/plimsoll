@@ -1,6 +1,6 @@
 # TODO
 
-Pending work after v0.1.0 (2026-11-26). The original spec is archived outside this repo.
+Pending work after v0.1.0 (2026-11-26). The original spec is in [docs/SPEC.md](docs/SPEC.md).
 
 ## Milestones
 
