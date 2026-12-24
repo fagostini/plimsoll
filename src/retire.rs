@@ -9,7 +9,7 @@ use crate::query::{human, lossy};
 use crate::store::now;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 pub struct Opts {
@@ -24,14 +24,29 @@ pub struct Opts {
 const SHOWN: usize = 20;
 const DAY: i64 = 86_400;
 
-struct Row {
-    on_target: bool,
+struct Vol {
     device: i64,
     location: String,
     label: String,
+}
+
+/// A copy that would remain.
+struct Copy {
+    vol: i64,
+    id: i64,
+    verified_at: Option<i64>,
+}
+
+/// One piece of content on the volumes to wipe.
+struct Content {
+    /// The strictest rule over every path, including the ones about to be wiped.
+    req: Req,
+    /// The file here that stands for it in the report: lowest (volume, id).
+    first: (i64, i64),
     path: Vec<u8>,
     size: u64,
-    verified_at: Option<i64>,
+    here: usize,
+    rest: Vec<Copy>,
 }
 
 /// What stands in the way of wiping; all empty = safe.
@@ -57,11 +72,14 @@ impl Problems {
 }
 
 /// (copies, places). Disks with no location set count as a place only if no copy has one.
-fn count(rows: &[&Row]) -> (u32, u32) {
-    let d: HashSet<i64> = rows.iter().map(|r| r.device).collect();
-    let l: HashSet<&str> = rows.iter().map(|r| r.location.as_str()).filter(|l| !l.is_empty()).collect();
-    let places = if rows.is_empty() { 0 } else { (l.len() as u32).max(1) };
-    (d.len() as u32, places)
+fn count<'a>(copies: impl Iterator<Item = &'a Copy>, vols: &HashMap<i64, Vol>) -> (u32, u32) {
+    let held: Vec<&Vol> = copies.map(|c| &vols[&c.vol]).collect();
+    if held.is_empty() {
+        return (0, 0);
+    }
+    let d: HashSet<i64> = held.iter().map(|v| v.device).collect();
+    let l: HashSet<&str> = held.iter().map(|v| v.location.as_str()).filter(|l| !l.is_empty()).collect();
+    (d.len() as u32, (l.len() as u32).max(1))
 }
 
 /// Prints `check`. Returns true when the volume (or disk) is safe to wipe.
@@ -73,6 +91,14 @@ pub fn retire(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, w: &mut d
 
 /// Everything that makes wiping the volume (or disk) unsafe.
 pub fn check(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts) -> Result<Problems> {
+    check_with(db, policy, vol_id, o, 50_000)
+}
+
+/// Up to `max_lookups` pieces of content have their other copies looked up one by one; beyond
+/// that, reading every other volume once is quicker.
+fn check_with(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts, max_lookups: usize) -> Result<Problems> {
+    // One snapshot for all the reads below, even if a scan is writing meanwhile.
+    let db = &db.unchecked_transaction()?;
     let (label, device): (String, i64) =
         db.query_row("SELECT label, device_id FROM volume WHERE id = ?1", [vol_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     // Which volumes disappear.
@@ -111,14 +137,45 @@ pub fn check(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts) -> Result<
         }
     }
 
-    let (files, bytes): (i64, i64) = db.query_row(
-        &format!("SELECT count(*), coalesce(sum(size), 0) FROM file f WHERE {in_targets} AND f.state = 'ok'"),
-        params![vol_id, o.whole_disk, device],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    // Everything on the targets, good files grouped by content.
+    let vols: HashMap<i64, Vol> = db
+        .prepare("SELECT v.id, v.device_id, coalesce(d.location, ''), v.label FROM volume v JOIN device d ON d.id = v.device_id")?
+        .query_map([], |r| Ok((r.get(0)?, Vol { device: r.get(1)?, location: r.get(2)?, label: r.get(3)? })))?
+        .collect::<Result<_, _>>()?;
+    let (mut files, mut bytes) = (0u64, 0u64);
+    let mut corrupt = Vec::new();
+    let mut contents: HashMap<Vec<u8>, Content> = HashMap::new();
+    let mut st = db.prepare(&format!(
+        "SELECT f.volume_id, f.id, f.path, f.size, f.hash, f.state = 'ok' FROM file f WHERE {in_targets} AND f.state != 'gone'"
+    ))?;
+    let mut rows = st.query(params![vol_id, o.whole_disk, device])?;
+    while let Some(r) = rows.next()? {
+        let (at, size) = ((r.get(0)?, r.get(1)?), r.get::<_, i64>(3)? as u64);
+        let path = r.get_ref(2)?.as_blob()?;
+        let hash = r.get_ref(4)?.as_blob_or_null()?;
+        if !r.get::<_, bool>(5)? {
+            if size > 0 {
+                corrupt.push((&vols[&at.0].label, path.to_vec(), hash.map(<[u8]>::to_vec)));
+            }
+            continue;
+        }
+        files += 1;
+        bytes += size;
+        let Some(hash) = hash.filter(|_| size > 0) else { continue };
+        let req = policy.require(path);
+        if let Some(c) = contents.get_mut(hash) {
+            c.here += 1;
+            c.req = c.req.max(req);
+            if at < c.first {
+                (c.first, c.path, c.size) = (at, path.to_vec(), size);
+            }
+        } else {
+            contents.insert(hash.to_vec(), Content { req, first: at, path: path.to_vec(), size, here: 1, rest: Vec::new() });
+        }
+    }
     let what = if o.whole_disk { format!("whole disk of \"{label}\"") } else { format!("\"{label}\"") };
     let names: Vec<&str> = targets.iter().map(|t| t.1.as_str()).collect();
-    p.what = format!("Retiring {what} ({}): {files} files, {}", names.join(", "), human(bytes as u64));
+    p.what = format!("Retiring {what} ({}): {files} files, {}", names.join(", "), human(bytes));
 
     // 2. Unhashed files: their content is unknown, so they can't be shown to exist elsewhere.
     let mut st = db.prepare(&format!(
@@ -136,89 +193,74 @@ pub fn check(db: &Connection, policy: &Policy, vol_id: i64, o: &Opts) -> Result<
 
     // 2b. Corrupt with no good copy anywhere. Already damaged, but maybe partly recoverable
     // (a read error can be one bad sector), so the drive is not safe to wipe yet.
-    let mut st = db.prepare(&format!(
-        "SELECT v.label, f.path FROM file f JOIN volume v ON v.id = f.volume_id
-         WHERE {in_targets} AND f.state = 'corrupt' AND f.size > 0
-           AND NOT EXISTS (SELECT 1 FROM file g WHERE g.hash = f.hash AND g.state = 'ok')
-         ORDER BY v.label, f.path"
-    ))?;
-    let mut rows = st.query(params![vol_id, o.whole_disk, device])?;
-    while let Some(r) = rows.next()? {
-        let path: Vec<u8> = r.get(1)?;
-        if policy.require(&path).copies > 0 {
-            p.lost.push(format!("{}:/{}", r.get::<_, String>(0)?, lossy(&path)));
+    corrupt.sort();
+    let mut good = db.prepare("SELECT 1 FROM file WHERE hash = ?1 AND state = 'ok'")?;
+    for (label, path, hash) in &corrupt {
+        if policy.require(path).copies > 0 && !good.exists([hash])? {
+            p.lost.push(format!("{label}:/{}", lossy(path)));
         }
     }
 
-    // 3. Every piece of content on the targets, with all of its ok copies anywhere.
-    let mut st = db.prepare(&format!(
-        "WITH x AS (SELECT DISTINCT f.hash FROM file f
-                    WHERE {in_targets} AND f.state = 'ok' AND f.size > 0 AND f.hash IS NOT NULL)
-         SELECT f.hash, f.volume_id, v.device_id, coalesce(d.location, ''), v.label, f.path, f.size, f.verified_at
-         FROM x JOIN file f ON f.hash = x.hash JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
-         WHERE f.state = 'ok' ORDER BY f.hash"
-    ))?;
-    let mut rows = st.query(params![vol_id, o.whole_disk, device])?;
-    let cutoff = now - o.max_age_days as i64 * DAY;
-    let mut set: Vec<Row> = Vec::new();
-    let mut cur: Option<Vec<u8>> = None;
-    let mut judge = |set: &mut Vec<Row>| {
-        if set.is_empty() {
-            return;
+    // 3. The good copies of that content that would remain, anywhere else.
+    let add = |c: &mut Content, r: &rusqlite::Row| -> Result<()> {
+        c.req = c.req.max(policy.require(r.get_ref(2)?.as_blob()?));
+        c.rest.push(Copy { vol: r.get(0)?, id: r.get(1)?, verified_at: r.get(3)? });
+        Ok(())
+    };
+    if contents.len() <= max_lookups {
+        let mut st = db.prepare("SELECT volume_id, id, path, verified_at FROM file WHERE hash = ?1 AND state = 'ok'")?;
+        for (hash, c) in &mut contents {
+            let mut rows = st.query([hash])?;
+            while let Some(r) = rows.next()? {
+                if !target_ids.contains(&r.get(0)?) {
+                    add(c, r)?;
+                }
+            }
         }
-        // The strictest rule over every path, including the ones about to be wiped.
-        let req = set.iter().fold(Req { copies: 0, locations: 0 }, |a, r| a.max(policy.require(&r.path)));
-        let rest: Vec<&Row> = set.iter().filter(|r| !r.on_target).collect();
-        let fresh: Vec<&Row> = rest.iter().copied().filter(|r| r.verified_at.is_some_and(|t| t >= cutoff)).collect();
-        let meets = |(c, l): (u32, u32)| c >= req.copies && l >= req.locations;
-        let here: Vec<&Row> = set.iter().filter(|r| r.on_target).collect();
-        let first = here[0];
-        let shown = format!("{}:/{}", first.label, lossy(&first.path));
-        let extra = if here.len() > 1 { format!(" (+{} more paths here)", here.len() - 1) } else { String::new() };
-        if meets(count(&fresh)) {
-            // fine
-        } else if meets(count(&rest)) {
-            let stale: Vec<String> = rest
-                .iter()
-                .filter(|r| !r.verified_at.is_some_and(|t| t >= cutoff))
-                .take(2)
-                .map(|r| {
-                    let age = r.verified_at.map_or("never verified".into(), |t| format!("verified {} d ago", (now - t) / DAY));
-                    format!("{}:/{} {age}", r.label, lossy(&r.path))
-                })
-                .collect();
+    } else {
+        // Table order: through an index every row is a random read.
+        let mut st = db.prepare("SELECT volume_id, id, path, verified_at, hash FROM file NOT INDEXED WHERE state = 'ok' AND hash IS NOT NULL")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            if !target_ids.contains(&r.get(0)?)
+                && let Some(c) = contents.get_mut(r.get_ref(4)?.as_blob()?)
+            {
+                add(c, r)?;
+            }
+        }
+    }
+
+    let cutoff = now - o.max_age_days as i64 * DAY;
+    let is_fresh = |c: &&Copy| c.verified_at.is_some_and(|t| t >= cutoff);
+    let mut path_of = db.prepare("SELECT path FROM file WHERE id = ?1")?;
+    for mut c in contents.into_values() {
+        let meets = |(copies, places): (u32, u32)| copies >= c.req.copies && places >= c.req.locations;
+        if meets(count(c.rest.iter().filter(is_fresh), &vols)) {
+            continue;
+        }
+        let shown = format!("{}:/{}", vols[&c.first.0].label, lossy(&c.path));
+        let extra = if c.here > 1 { format!(" (+{} more paths here)", c.here - 1) } else { String::new() };
+        let (copies, places) = count(c.rest.iter(), &vols);
+        if meets((copies, places)) {
+            c.rest.sort_by_key(|r| (r.vol, r.id));
+            let mut stale = Vec::new();
+            for r in c.rest.iter().filter(|r| !is_fresh(r)).take(2) {
+                let age = r.verified_at.map_or("never verified".into(), |t| format!("verified {} d ago", (now - t) / DAY));
+                let path: Vec<u8> = path_of.query_row([r.id], |r| r.get(0))?;
+                stale.push(format!("{}:/{} {age}", vols[&r.vol].label, lossy(&path)));
+            }
             p.stale.push(format!("{shown}{extra}  — relies on {}", stale.join(", ")));
         } else {
-            let (c, l) = count(&rest);
-            p.bytes_short += first.size;
-            p.gone += (c == 0) as usize;
+            p.bytes_short += c.size;
+            p.gone += (copies == 0) as usize;
             p.short.push(format!(
-                "{shown}{extra}  {}  — {c} of {} copies, {l} of {} places would remain",
-                human(first.size),
-                req.copies,
-                req.locations
+                "{shown}{extra}  {}  — {copies} of {} copies, {places} of {} places would remain",
+                human(c.size),
+                c.req.copies,
+                c.req.locations
             ));
         }
-        set.clear();
-    };
-    while let Some(r) = rows.next()? {
-        let hash: Vec<u8> = r.get(0)?;
-        if cur.as_ref() != Some(&hash) {
-            judge(&mut set);
-            cur = Some(hash);
-        }
-        let vid: i64 = r.get(1)?;
-        set.push(Row {
-            on_target: target_ids.contains(&vid),
-            device: r.get(2)?,
-            location: r.get(3)?,
-            label: r.get(4)?,
-            path: r.get(5)?,
-            size: r.get::<_, i64>(6)? as u64,
-            verified_at: r.get(7)?,
-        });
     }
-    judge(&mut set);
     p.short.sort();
     p.stale.sort();
     Ok(p)
@@ -316,8 +358,14 @@ mod tests {
     fn run(db: &Connection, vol: i64, whole_disk: bool, policy: &str) -> (bool, String) {
         let o = Opts { whole_disk, max_age_days: 180, scan_age_days: 7, show_all: true };
         let mut out = Vec::new();
-        let safe = retire(db, &Policy::parse(policy).unwrap(), vol, &o, &mut out).unwrap();
-        (safe, String::from_utf8(out).unwrap())
+        let policy = Policy::parse(policy).unwrap();
+        let safe = retire(db, &policy, vol, &o, &mut out).unwrap();
+        // Lookups and the full read must agree to the letter.
+        let mut full = Vec::new();
+        report(&check_with(db, &policy, vol, &o, 0).unwrap(), &o, &mut full).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(out, String::from_utf8(full).unwrap());
+        (safe, out)
     }
 
     #[test]
