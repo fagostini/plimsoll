@@ -32,7 +32,9 @@ Pending work after v0.1.0 (2026-11-26). The original spec is in [docs/SPEC.md](d
 - [ ] Two rclone remotes on the same cloud account count as two devices
 - [ ] `watch` polls every 2 s; switch to udisks2 D-Bus signals if polling costs power
 - [ ] `find` is a full table scan; add an FTS5 trigram index if it gets slow on millions of files
-- [ ] GUI shows reports as CLI text; native tables later
+- [x] GUI: copy map over all drives, native tables (wipe details, scan and copy output are still CLI text)
+- [ ] Drive lists and searches judge a file by the rule for its own path; the map, at-risk and retire take the strictest rule over every copy's path
+- [ ] At the next release: point the metainfo screenshot at `map.png` (retire.png is gone after v0.2.0)
 - [ ] Flatpak can't do rclone remotes, `watch` or `--volume-root` (need host binaries or write access)
 
 ## Later ideas (from the spec and the gap note)

@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 pub fn human(bytes: u64) -> String {
@@ -172,15 +172,28 @@ pub fn table<'a, const N: usize>(
 
 /// Glob on the file name, or on the whole path if the pattern contains '/'.
 pub fn find(db: &Connection, pattern: &str, volume: Option<i64>, w: &mut dyn Write) -> Result<u64> {
-    let rows = find_rows(db, pattern, volume, usize::MAX)?;
-    for [loc, size, mtime] in &rows {
-        writeln!(w, "{loc}  {size}  {mtime}")?;
+    let rows = find_rows(db, pattern, volume, usize::MAX, |_, _| Ok(Some(())))?;
+    for (f, ()) in &rows {
+        writeln!(w, "{}  {}  {}", f.loc, human(f.size), f.mtime)?;
     }
     Ok(rows.len() as u64)
 }
 
-/// [VOLUME:/path, size, mtime] of up to `limit` matches.
-pub fn find_rows(db: &Connection, pattern: &str, volume: Option<i64>, limit: usize) -> Result<Vec<[String; 3]>> {
+pub struct Found {
+    /// VOLUME:/path
+    pub loc: String,
+    pub size: u64,
+    pub mtime: String,
+}
+
+/// Up to `limit` matches, each with what `judge(path, hash)` made of it; None leaves the file out.
+pub fn find_rows<T>(
+    db: &Connection,
+    pattern: &str,
+    volume: Option<i64>,
+    limit: usize,
+    judge: impl Fn(&[u8], Option<&[u8]>) -> Result<Option<T>>,
+) -> Result<Vec<(Found, T)>> {
     let on_path = pattern.contains('/');
     let glob = globset::GlobBuilder::new(pattern.trim_start_matches('/'))
         .case_insensitive(true)
@@ -189,7 +202,7 @@ pub fn find_rows(db: &Connection, pattern: &str, volume: Option<i64>, limit: usi
         .compile_matcher();
     // ponytail: full table scan, ~1 s per few million rows; add an FTS5 trigram index if that hurts
     let mut st = db.prepare(
-        "SELECT v.label, f.path, f.size, datetime(f.mtime_ns / 1000000000, 'unixepoch', 'localtime')
+        "SELECT v.label, f.path, f.size, datetime(f.mtime_ns / 1000000000, 'unixepoch', 'localtime'), f.hash
          FROM file f JOIN volume v ON v.id = f.volume_id
          WHERE f.state != 'gone' AND (?1 IS NULL OR f.volume_id = ?1)
          ORDER BY v.label, f.path",
@@ -202,9 +215,9 @@ pub fn find_rows(db: &Connection, pattern: &str, volume: Option<i64>, limit: usi
         }
         let path = lossy(&r.get::<_, Vec<u8>>(1)?);
         let subject = if on_path { path.as_str() } else { path.rsplit('/').next().unwrap_or(&path) };
-        if glob.is_match(subject) {
+        if glob.is_match(subject) && let Some(t) = judge(r.get_ref(1)?.as_blob()?, r.get_ref(4)?.as_blob_or_null()?)? {
             let label: String = r.get(0)?;
-            out.push([format!("{label}:/{path}"), human(r.get::<_, i64>(2)? as u64), r.get::<_, String>(3)?]);
+            out.push((Found { loc: format!("{label}:/{path}"), size: r.get::<_, i64>(2)? as u64, mtime: r.get(3)? }, t));
         }
     }
     Ok(out)
@@ -225,71 +238,176 @@ pub fn ls(db: &Connection, vol: i64, dir: &[u8], w: &mut dyn Write) -> Result<()
         return Ok(());
     }
 
-    table(w, ls_rows(db, vol, dir, |_, _| true)?.iter(), &[1, 3, 4])
+    let rows: Vec<[String; 6]> = ls_rows(db, vol, dir, |_, _, _| Some(false))?
+        .into_iter()
+        .map(|e| {
+            let (name, files) = match e.files {
+                Some(n) => (format!("{}/", lossy(&e.name)), format!("{n} {}", if n == 1 { "file" } else { "files" })),
+                None => (lossy(&e.name), String::new()),
+            };
+            [name, human(e.size), files, e.copies.to_string(), e.places.to_string(), e.mtime]
+        })
+        .collect();
+    table(w, rows.iter(), &[1, 3, 4])
 }
 
-/// Children of a catalogued directory: [name (dirs end in '/'), size, "N files", copies, places, mtime].
-/// Copies and places count like `at-risk` does (distinct disks; unhashed = 1). A folder shows the
-/// fewest among its files. `keep(copies, places)` filters files; a folder is listed if any file
-/// inside it is kept, and counts only those.
-pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8], keep: impl Fn(u32, u32) -> bool) -> Result<Vec<[String; 6]>> {
+/// A child of a catalogued directory.
+pub struct Entry {
+    pub name: Vec<u8>,
+    pub size: u64,
+    /// How many files a folder holds; None for a file.
+    pub files: Option<u64>,
+    /// Of a folder: the fewest among its files.
+    pub copies: u32,
+    pub places: u32,
+    /// Files `judge` marked.
+    pub marked: u64,
+    pub mtime: String,
+}
+
+/// (copies, places) of a content hash, counted like `at-risk` does.
+pub fn counts(db: &Connection, hash: &[u8]) -> Result<(u32, u32)> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(DISTINCT v.device_id), count(DISTINCT nullif(d.location, ''))
+             FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
+             WHERE f.hash = ?1 AND f.state = 'ok'",
+        )?
+        .query_row([hash], |r| {
+            let (c, l): (u32, u32) = (r.get(0)?, r.get(1)?);
+            Ok((c, if c == 0 { 0 } else { l.max(1) }))
+        })?)
+}
+
+/// `tally` of the volumes holding each content, for content on more than one.
+fn on_several_volumes(db: &Connection, tally: impl Fn(&[i64]) -> (u32, u32)) -> Result<HashMap<Vec<u8>, (u32, u32)>> {
+    let mut st = db.prepare("SELECT hash, volume_id FROM file INDEXED BY file_hash WHERE state = 'ok' AND hash IS NOT NULL ORDER BY hash")?;
+    let mut rows = st.query([])?;
+    let mut out = HashMap::new();
+    let (mut hash, mut vols) = (Vec::new(), Vec::<i64>::new());
+    loop {
+        let row = rows.next()?;
+        let next = row.map(|r| Ok::<_, rusqlite::Error>((r.get_ref(0)?.as_blob()?, r.get(1)?))).transpose()?;
+        if next.is_none_or(|(h, _)| h != hash) {
+            if vols.len() > 1 {
+                out.insert(hash.clone(), tally(&vols));
+            }
+            vols.clear();
+        }
+        let Some((h, v)) = next else { return Ok(out) };
+        if h != hash {
+            hash.clear();
+            hash.extend_from_slice(h);
+        }
+        if !vols.contains(&v) {
+            vols.push(v);
+        }
+    }
+}
+
+/// Children of a catalogued directory, folders first. Copies and places count like `at-risk`
+/// does (distinct disks; unhashed = 1). `judge(path, copies, places)` marks a file (Some(true))
+/// or leaves it out (None); a folder is listed if any file inside it is kept, and counts only those.
+pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8], judge: impl Fn(&[u8], u32, u32) -> Option<bool>) -> Result<Vec<Entry>> {
+    list(db, vol, dir, judge, 50_000)
+}
+
+fn list(
+    db: &Connection,
+    vol: i64,
+    dir: &[u8],
+    judge: impl Fn(&[u8], u32, u32) -> Option<bool>,
+    max_lookups: usize,
+) -> Result<Vec<Entry>> {
     // Children: a blob range [dir/, dir0) uses the (volume_id, path) index. '0' is '/' + 1.
     let (lo, hi) = if dir.is_empty() {
         (Vec::new(), vec![0xff; 1])
     } else {
         ([dir, b"/"].concat(), [dir, b"0"].concat())
     };
+    let disks: HashMap<i64, (i64, String)> = db
+        .prepare("SELECT v.id, v.device_id, coalesce(d.location, '') FROM volume v JOIN device d ON d.id = v.device_id")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<Result<_, _>>()?;
+    let tally = |vols: &[i64]| {
+        let held: Vec<_> = vols.iter().filter_map(|v| disks.get(v)).collect();
+        let devices: HashSet<i64> = held.iter().map(|d| d.0).collect();
+        let places: HashSet<&str> = held.iter().map(|d| d.1.as_str()).filter(|l| !l.is_empty()).collect();
+        (devices.len() as u32, if devices.is_empty() { 0 } else { (places.len() as u32).max(1) })
+    };
+    // One index lookup per file, until there are so many that reading the whole index in order is
+    // quicker than jumping around in it.
+    let mut on = db.prepare("SELECT volume_id FROM file WHERE hash = ?1 AND state = 'ok'")?;
+    let mut lookups = 0;
+    let mut known: HashMap<Vec<u8>, (u32, u32)> = HashMap::new(); // content found many times over
+    let mut shared: Option<HashMap<Vec<u8>, (u32, u32)>> = None; // all content on several volumes
+    let mut count = |hash: &[u8], ok: bool| -> Result<(u32, u32)> {
+        // Only a good file is sure to be a copy itself; a corrupt one always needs the lookup.
+        if ok && let Some(s) = &shared {
+            return Ok(s.get(hash).copied().unwrap_or((1, 1)));
+        }
+        if let Some(&c) = known.get(hash) {
+            return Ok(c);
+        }
+        let (mut n, mut vols) = (0, Vec::<i64>::new());
+        let mut rows = on.query([hash])?;
+        while let Some(r) = rows.next()? {
+            n += 1;
+            let v = r.get(0)?;
+            if !vols.contains(&v) {
+                vols.push(v);
+            }
+        }
+        let c = tally(&vols);
+        if n > 8 {
+            known.insert(hash.to_vec(), c);
+        }
+        lookups += 1;
+        if lookups == max_lookups {
+            shared = Some(on_several_volumes(db, tally)?);
+        }
+        Ok(c)
+    };
+    // The date is only shown for files directly in `dir`, and slow to format for all below it.
     let mut st = db.prepare(
-        "WITH sub AS (SELECT path, size, mtime_ns, hash FROM file
-                      WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'),
-         c AS (SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
-                      max(count(DISTINCT nullif(d.location, '')), 1) AS locs
-               FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
-               WHERE f.state = 'ok' AND f.hash IN (SELECT hash FROM sub) GROUP BY f.hash)
-         SELECT sub.path, sub.size, datetime(sub.mtime_ns / 1000000000, 'unixepoch', 'localtime'),
-                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.copies, 0) END,
-                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.locs, 0) END
-         FROM sub LEFT JOIN c ON c.hash = sub.hash",
+        "SELECT path, size, CASE WHEN instr(substr(path, length(?2) + 1), x'2f') = 0
+                                 THEN datetime(mtime_ns / 1000000000, 'unixepoch', 'localtime') END, hash, state = 'ok'
+         FROM file WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'",
     )?;
     let mut rows = st.query(params![vol, lo, hi])?;
-    // dirs: (files, bytes, fewest copies, fewest places)
-    let mut dirs: BTreeMap<Vec<u8>, (u64, u64, u32, u32)> = BTreeMap::new();
-    let mut files: BTreeMap<Vec<u8>, (u64, String, u32, u32)> = BTreeMap::new();
+    let mut dirs: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
+    let mut files: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
     let mut any = false;
     while let Some(r) = rows.next()? {
         any = true;
-        let (copies, places): (u32, u32) = (r.get(3)?, r.get(4)?);
-        if !keep(copies, places) {
-            continue;
-        }
+        let (copies, places) = match r.get_ref(3)?.as_blob_or_null()? {
+            Some(h) => count(h, r.get(4)?)?,
+            None => (1, 1),
+        };
         let path: Vec<u8> = r.get(0)?;
+        let Some(marked) = judge(&path, copies, places) else { continue };
+        let marked = marked as u64;
         let size = r.get::<_, i64>(1)? as u64;
         let rest = &path[lo.len()..];
         match rest.iter().position(|&c| c == b'/') {
             Some(i) => {
-                let d = dirs.entry(rest[..i].to_vec()).or_insert((0, 0, u32::MAX, u32::MAX));
-                d.0 += 1;
-                d.1 += size;
-                d.2 = d.2.min(copies);
-                d.3 = d.3.min(places);
+                let name = rest[..i].to_vec();
+                let d = dirs.entry(name.clone()).or_insert(Entry { name, size: 0, files: Some(0), copies, places, marked: 0, mtime: String::new() });
+                d.files = d.files.map(|n| n + 1);
+                d.size += size;
+                d.copies = d.copies.min(copies);
+                d.places = d.places.min(places);
+                d.marked += marked;
             }
             None => {
-                files.insert(rest.to_vec(), (size, r.get(2)?, copies, places));
+                files.insert(rest.to_vec(), Entry { name: rest.to_vec(), size, files: None, copies, places, marked, mtime: r.get(2)? });
             }
         }
     }
     if !any {
         bail!("nothing catalogued at that path");
     }
-    let mut out: Vec<[String; 6]> = Vec::new();
-    for (name, (count, size, c, l)) in dirs {
-        let noun = if count == 1 { "file" } else { "files" };
-        out.push([format!("{}/", lossy(&name)), human(size), format!("{count} {noun}"), c.to_string(), l.to_string(), String::new()]);
-    }
-    for (name, (size, mtime, c, l)) in files {
-        out.push([lossy(&name), human(size), String::new(), c.to_string(), l.to_string(), mtime]);
-    }
-    Ok(out)
+    Ok(dirs.into_values().chain(files.into_values()).collect())
 }
 
 fn csv(field: &str) -> String {
@@ -413,9 +531,52 @@ mod tests {
         assert!(out(|w| ls(&db, 1, b"top.txt", w)).starts_with("top.txt"));
         assert!(ls(&db, 1, b"nope", &mut Vec::new()).is_err());
         // One disk only: every file has 1 copy; a folder survives the filter if any file inside does.
-        assert_eq!(ls_rows(&db, 1, b"", |c, _| c == 1).unwrap().len(), 3);
-        assert!(ls_rows(&db, 1, b"", |c, _| c >= 2).unwrap().is_empty());
-        assert_eq!(ls_rows(&db, 1, b"", |_, _| true).unwrap()[1][3], "1", "folder shows fewest copies");
+        assert_eq!(ls_rows(&db, 1, b"", |_, c, _| (c == 1).then_some(true)).unwrap().len(), 3);
+        assert!(ls_rows(&db, 1, b"", |_, c, _| (c >= 2).then_some(true)).unwrap().is_empty());
+        let photos = &ls_rows(&db, 1, b"", |p, _, _| Some(p.ends_with(b"CR2"))).unwrap()[1];
+        assert_eq!((photos.copies, photos.files, photos.marked), (1, Some(3), 2), "folder shows fewest copies");
+        assert_eq!(counts(&db, &[0, 0xff]).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn ls_counts_disks_and_places() {
+        let db = ledger();
+        db.execute_batch("UPDATE device SET location = 'home' WHERE id = 1; UPDATE device SET location = 'office' WHERE id = 2").unwrap();
+        let add = |vol: i64, path: &str, hash: Option<u8>, state: &str| {
+            db.execute(
+                "INSERT INTO file(volume_id, path, size, mtime_ns, hash, seen_at, state) VALUES (?1, ?2, 1, 0, ?3, 1, ?4)",
+                params![vol, path.as_bytes(), hash.map(|h| vec![h; 32]), state],
+            )
+            .unwrap();
+        };
+        for (vol, path, hash, state) in [
+            (1, "c/disks", Some(1), "ok"),
+            (2, "x1", Some(1), "ok"),
+            (3, "x1", Some(1), "ok"), // same disk as volume 2
+            (1, "c/partitions", Some(2), "ok"),
+            (4, "x2", Some(2), "ok"), // same disk as volume 1
+            (1, "c/lost-twin", Some(3), "ok"),
+            (2, "x3", Some(3), "gone"),
+            (1, "c/bad", Some(4), "corrupt"),
+            (1, "c/unhashed", None, "ok"),
+        ] {
+            add(vol, path, hash, state);
+        }
+        for i in 0..10 {
+            add(1, &format!("c/many{i}"), Some(5), "ok");
+        }
+        add(2, "x5", Some(5), "ok");
+        for max_lookups in [usize::MAX, 1] {
+            let rows = list(&db, 1, b"c", |_, _, _| Some(false), max_lookups).unwrap();
+            let got = |n: &str| rows.iter().find(|e| e.name == n.as_bytes()).map(|e| (e.copies, e.places)).unwrap();
+            assert_eq!(got("disks"), (2, 2));
+            assert_eq!(got("partitions"), (1, 1));
+            assert_eq!(got("lost-twin"), (1, 1));
+            assert_eq!(got("bad"), (0, 0));
+            assert_eq!(got("unhashed"), (1, 1));
+            assert!((0..10).all(|i| got(&format!("many{i}")) == (2, 2)));
+            assert!(rows.iter().all(|e| !e.mtime.is_empty()));
+        }
     }
 
     #[test]
