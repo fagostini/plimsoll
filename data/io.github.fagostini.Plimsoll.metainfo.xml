@@ -31,11 +31,23 @@
   </provides>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/fagostini/plimsoll/v0.2.0/data/screenshots/retire.png</image>
-      <caption>Checking whether a drive can be wiped</caption>
+      <image>https://raw.githubusercontent.com/fagostini/plimsoll/v0.3.0/data/screenshots/map.png</image>
+      <caption>Folders against drives: which files have too few copies</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <description>
+        <p>A new window, and faster checks on large drives.</p>
+        <ul>
+          <li>All drives: a map of your folders against your drives shows which files have too few copies</li>
+          <li>"If I wipe it?" on any drive shows what would be lost before you do it</li>
+          <li>Drives, searches and tags are proper tables, with every copy of the selected file or folder beside them</li>
+          <li>Scans run in the background while you browse</li>
+          <li>Opening a large drive and checking whether it can be wiped are 2 to 4 times faster</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-01">
       <description>
         <p>Tags and making extra copies.</p>
