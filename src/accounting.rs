@@ -92,6 +92,9 @@ impl Policy {
 
     /// Last matching rule wins (so a later rule can relax an earlier one); no match → default.
     pub fn require(&self, path: &[u8]) -> Req {
+        if self.rules.is_empty() {
+            return self.default; // called for every file: don't decode the path for nothing
+        }
         let p = lossy(path);
         self.rules.iter().rev().find(|(g, _)| g.is_match(&p)).map_or(self.default, |&(_, r)| r)
     }
