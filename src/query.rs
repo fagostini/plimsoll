@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 
 pub fn human(bytes: u64) -> String {
@@ -279,27 +279,100 @@ pub fn counts(db: &Connection, hash: &[u8]) -> Result<(u32, u32)> {
         })?)
 }
 
+/// `tally` of the volumes holding each content, for content on more than one.
+fn on_several_volumes(db: &Connection, tally: impl Fn(&[i64]) -> (u32, u32)) -> Result<HashMap<Vec<u8>, (u32, u32)>> {
+    let mut st = db.prepare("SELECT hash, volume_id FROM file INDEXED BY file_hash WHERE state = 'ok' AND hash IS NOT NULL ORDER BY hash")?;
+    let mut rows = st.query([])?;
+    let mut out = HashMap::new();
+    let (mut hash, mut vols) = (Vec::new(), Vec::<i64>::new());
+    loop {
+        let row = rows.next()?;
+        let next = row.map(|r| Ok::<_, rusqlite::Error>((r.get_ref(0)?.as_blob()?, r.get(1)?))).transpose()?;
+        if next.is_none_or(|(h, _)| h != hash) {
+            if vols.len() > 1 {
+                out.insert(hash.clone(), tally(&vols));
+            }
+            vols.clear();
+        }
+        let Some((h, v)) = next else { return Ok(out) };
+        if h != hash {
+            hash.clear();
+            hash.extend_from_slice(h);
+        }
+        if !vols.contains(&v) {
+            vols.push(v);
+        }
+    }
+}
+
 /// Children of a catalogued directory, folders first. Copies and places count like `at-risk`
 /// does (distinct disks; unhashed = 1). `judge(path, copies, places)` marks a file (Some(true))
 /// or leaves it out (None); a folder is listed if any file inside it is kept, and counts only those.
 pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8], judge: impl Fn(&[u8], u32, u32) -> Option<bool>) -> Result<Vec<Entry>> {
+    list(db, vol, dir, judge, 50_000)
+}
+
+fn list(
+    db: &Connection,
+    vol: i64,
+    dir: &[u8],
+    judge: impl Fn(&[u8], u32, u32) -> Option<bool>,
+    max_lookups: usize,
+) -> Result<Vec<Entry>> {
     // Children: a blob range [dir/, dir0) uses the (volume_id, path) index. '0' is '/' + 1.
     let (lo, hi) = if dir.is_empty() {
         (Vec::new(), vec![0xff; 1])
     } else {
         ([dir, b"/"].concat(), [dir, b"0"].concat())
     };
+    let disks: HashMap<i64, (i64, String)> = db
+        .prepare("SELECT v.id, v.device_id, coalesce(d.location, '') FROM volume v JOIN device d ON d.id = v.device_id")?
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<Result<_, _>>()?;
+    let tally = |vols: &[i64]| {
+        let held: Vec<_> = vols.iter().filter_map(|v| disks.get(v)).collect();
+        let devices: HashSet<i64> = held.iter().map(|d| d.0).collect();
+        let places: HashSet<&str> = held.iter().map(|d| d.1.as_str()).filter(|l| !l.is_empty()).collect();
+        (devices.len() as u32, if devices.is_empty() { 0 } else { (places.len() as u32).max(1) })
+    };
+    // One index lookup per file, until there are so many that reading the whole index in order is
+    // quicker than jumping around in it.
+    let mut on = db.prepare("SELECT volume_id FROM file WHERE hash = ?1 AND state = 'ok'")?;
+    let mut lookups = 0;
+    let mut known: HashMap<Vec<u8>, (u32, u32)> = HashMap::new(); // content found many times over
+    let mut shared: Option<HashMap<Vec<u8>, (u32, u32)>> = None; // all content on several volumes
+    let mut count = |hash: &[u8], ok: bool| -> Result<(u32, u32)> {
+        // Only a good file is sure to be a copy itself; a corrupt one always needs the lookup.
+        if ok && let Some(s) = &shared {
+            return Ok(s.get(hash).copied().unwrap_or((1, 1)));
+        }
+        if let Some(&c) = known.get(hash) {
+            return Ok(c);
+        }
+        let (mut n, mut vols) = (0, Vec::<i64>::new());
+        let mut rows = on.query([hash])?;
+        while let Some(r) = rows.next()? {
+            n += 1;
+            let v = r.get(0)?;
+            if !vols.contains(&v) {
+                vols.push(v);
+            }
+        }
+        let c = tally(&vols);
+        if n > 8 {
+            known.insert(hash.to_vec(), c);
+        }
+        lookups += 1;
+        if lookups == max_lookups {
+            shared = Some(on_several_volumes(db, tally)?);
+        }
+        Ok(c)
+    };
+    // The date is only shown for files directly in `dir`, and slow to format for all below it.
     let mut st = db.prepare(
-        "WITH sub AS (SELECT path, size, mtime_ns, hash FROM file
-                      WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'),
-         c AS (SELECT f.hash AS hash, count(DISTINCT v.device_id) AS copies,
-                      max(count(DISTINCT nullif(d.location, '')), 1) AS locs
-               FROM file f JOIN volume v ON v.id = f.volume_id JOIN device d ON d.id = v.device_id
-               WHERE f.state = 'ok' AND f.hash IN (SELECT hash FROM sub) GROUP BY f.hash)
-         SELECT sub.path, sub.size, datetime(sub.mtime_ns / 1000000000, 'unixepoch', 'localtime'),
-                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.copies, 0) END,
-                CASE WHEN sub.hash IS NULL THEN 1 ELSE coalesce(c.locs, 0) END
-         FROM sub LEFT JOIN c ON c.hash = sub.hash",
+        "SELECT path, size, CASE WHEN instr(substr(path, length(?2) + 1), x'2f') = 0
+                                 THEN datetime(mtime_ns / 1000000000, 'unixepoch', 'localtime') END, hash, state = 'ok'
+         FROM file WHERE volume_id = ?1 AND path >= ?2 AND path < ?3 AND state != 'gone'",
     )?;
     let mut rows = st.query(params![vol, lo, hi])?;
     let mut dirs: BTreeMap<Vec<u8>, Entry> = BTreeMap::new();
@@ -307,7 +380,10 @@ pub fn ls_rows(db: &Connection, vol: i64, dir: &[u8], judge: impl Fn(&[u8], u32,
     let mut any = false;
     while let Some(r) = rows.next()? {
         any = true;
-        let (copies, places): (u32, u32) = (r.get(3)?, r.get(4)?);
+        let (copies, places) = match r.get_ref(3)?.as_blob_or_null()? {
+            Some(h) => count(h, r.get(4)?)?,
+            None => (1, 1),
+        };
         let path: Vec<u8> = r.get(0)?;
         let Some(marked) = judge(&path, copies, places) else { continue };
         let marked = marked as u64;
@@ -460,6 +536,47 @@ mod tests {
         let photos = &ls_rows(&db, 1, b"", |p, _, _| Some(p.ends_with(b"CR2"))).unwrap()[1];
         assert_eq!((photos.copies, photos.files, photos.marked), (1, Some(3), 2), "folder shows fewest copies");
         assert_eq!(counts(&db, &[0, 0xff]).unwrap(), (1, 1));
+    }
+
+    #[test]
+    fn ls_counts_disks_and_places() {
+        let db = ledger();
+        db.execute_batch("UPDATE device SET location = 'home' WHERE id = 1; UPDATE device SET location = 'office' WHERE id = 2").unwrap();
+        let add = |vol: i64, path: &str, hash: Option<u8>, state: &str| {
+            db.execute(
+                "INSERT INTO file(volume_id, path, size, mtime_ns, hash, seen_at, state) VALUES (?1, ?2, 1, 0, ?3, 1, ?4)",
+                params![vol, path.as_bytes(), hash.map(|h| vec![h; 32]), state],
+            )
+            .unwrap();
+        };
+        for (vol, path, hash, state) in [
+            (1, "c/disks", Some(1), "ok"),
+            (2, "x1", Some(1), "ok"),
+            (3, "x1", Some(1), "ok"), // same disk as volume 2
+            (1, "c/partitions", Some(2), "ok"),
+            (4, "x2", Some(2), "ok"), // same disk as volume 1
+            (1, "c/lost-twin", Some(3), "ok"),
+            (2, "x3", Some(3), "gone"),
+            (1, "c/bad", Some(4), "corrupt"),
+            (1, "c/unhashed", None, "ok"),
+        ] {
+            add(vol, path, hash, state);
+        }
+        for i in 0..10 {
+            add(1, &format!("c/many{i}"), Some(5), "ok");
+        }
+        add(2, "x5", Some(5), "ok");
+        for max_lookups in [usize::MAX, 1] {
+            let rows = list(&db, 1, b"c", |_, _, _| Some(false), max_lookups).unwrap();
+            let got = |n: &str| rows.iter().find(|e| e.name == n.as_bytes()).map(|e| (e.copies, e.places)).unwrap();
+            assert_eq!(got("disks"), (2, 2));
+            assert_eq!(got("partitions"), (1, 1));
+            assert_eq!(got("lost-twin"), (1, 1));
+            assert_eq!(got("bad"), (0, 0));
+            assert_eq!(got("unhashed"), (1, 1));
+            assert!((0..10).all(|i| got(&format!("many{i}")) == (2, 2)));
+            assert!(rows.iter().all(|e| !e.mtime.is_empty()));
+        }
     }
 
     #[test]
